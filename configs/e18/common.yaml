@@ -1,0 +1,10 @@
+base: ../base.yaml
+device: cuda
+data:
+  sequence_length: 16
+  num_workers: 4
+  prefetch_factor: 8
+training:
+  batch_size: 8
+  log_interval_seconds: 60
+  checkpoint_interval_seconds: 1800

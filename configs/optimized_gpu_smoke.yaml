@@ -1,0 +1,8 @@
+base: /cognitive_comp/tuxiangqi/workspace/pre_expert/configs/e18/E3_P1.yaml
+data:
+  max_requests_per_split: 1
+  max_tokens_per_request: 32
+training:
+  epochs: 1
+  log_interval_seconds: 0.01
+  checkpoint_interval_seconds: 0.05

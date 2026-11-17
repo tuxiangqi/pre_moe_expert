@@ -1,0 +1,3 @@
+base: common.yaml
+prediction: {module: P2, scheme: B}
+model: {type: mlp, width: 192, layers: 1}

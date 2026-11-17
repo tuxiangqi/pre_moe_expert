@@ -1,0 +1,3 @@
+base: ../e18/common.yaml
+training:
+  batch_size: 128
