@@ -1,0 +1,12 @@
+base: ../e18_batch128/common.yaml
+prediction:
+  module: P1
+  scheme: A
+model:
+  type: layer_heads
+  width: 192
+  layers: 1
+  head_width: 64
+  head_residual: false
+loss:
+  type: bce

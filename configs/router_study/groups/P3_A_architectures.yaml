@@ -1,0 +1,10 @@
+models:
+  mlp192: ../P3_A_mlp192.yaml
+  resmlp256: ../P3_A_resmlp256.yaml
+  frozen: ../P3_A_frozen.yaml
+  router_res32: ../P3_A_router_res32.yaml
+  router_res64: ../P3_A_router_res64.yaml
+  router_res128: ../P3_A_router_res128.yaml
+  heads: ../P3_A_heads.yaml
+  residual_heads: ../P3_A_residual_heads.yaml
+  adapter64: ../P3_A_adapter64.yaml

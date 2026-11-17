@@ -12,5 +12,7 @@ def merge(a, b):
 def load(path):
     path = Path(path).resolve()
     cfg = yaml.safe_load(path.read_text()) or {}
+    if cfg.get('model', {}).get('file'):
+        cfg['model']['file'] = str((path.parent / cfg['model']['file']).resolve())
     parent = cfg.pop('base', None)
     return merge(load(path.parent / parent), cfg) if parent else cfg

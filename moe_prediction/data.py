@@ -32,7 +32,8 @@ def make_splits(root, seed, ratios=(0.8, 0.1, 0.1)):
 
 class RoutingDataset(Dataset):
     def __init__(self, paths, module, scheme='A', phase='both', sequence_length=1,
-                 max_tokens_per_request=None, cache_root=None):
+                 max_tokens_per_request=None, cache_root=None, return_teacher_logits=False):
+        self.return_teacher_logits = return_teacher_logits
         self.module = int(str(module).upper().removeprefix('P'))
         if self.module not in range(5) or scheme not in ('A', 'B') or phase not in ('both', 'prefill', 'decode') or sequence_length < 1:
             raise ValueError('Invalid module, scheme, phase or sequence length')
@@ -80,6 +81,8 @@ class RoutingDataset(Dataset):
                 arrays['scores'] = np.memmap(path/'expert_scores.bin', dtype=np.float32, mode='r', shape=(n,40,256))
             else:
                 arrays['hidden'] = np.memmap(path/'hidden_states.bin', dtype=np.uint16, mode='r', shape=(n,8,2048))
+            if self.return_teacher_logits and 'scores' not in arrays:
+                arrays['scores'] = np.memmap(path/'expert_scores.bin', dtype=np.float32, mode='r', shape=(n,40,256))
             # Compact caches are optional, immutable derivatives of the raw files.
             if self.cache_root:
                 directory = self.cache_root / path.parent.name / path.name
@@ -127,6 +130,8 @@ class RoutingDataset(Dataset):
         else:
             bits = torch.from_numpy(np.array((a['compact'][start:stop] if 'compact' in a else a['hidden'][start:stop, self.slot, :]), dtype=np.uint16))
             result['hidden'] = bits.view(torch.bfloat16).float().reshape(b,t,2048)
+        if self.return_teacher_logits:
+            result['teacher_logits'] = torch.from_numpy(np.array(a['scores'][start:stop, self.module*8:self.module*8+8], dtype=np.float32)).reshape(b,t,8,256)
         return result
 
     def __getitem__(self, index):
@@ -148,6 +153,8 @@ class RoutingDataset(Dataset):
         else:
             bits = torch.from_numpy(np.array((a['compact'][start:stop] if 'compact' in a else a['hidden'][start:stop, self.slot, :]), dtype=np.uint16))
             result['hidden'] = bits.view(torch.bfloat16).float()
+        if self.return_teacher_logits:
+            result['teacher_logits'] = torch.from_numpy(np.array(a['scores'][start:stop, self.module*8:self.module*8+8], dtype=np.float32))
         return result
 
 

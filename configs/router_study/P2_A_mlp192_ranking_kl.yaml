@@ -1,0 +1,14 @@
+base: ../e18_batch128/common.yaml
+prediction:
+  module: P2
+  scheme: A
+model:
+  type: mlp
+  width: 192
+  layers: 1
+loss:
+  type: ranking_kl
+  ranking_weight: 0.1
+  kl_weight: 1.0
+  temperature: 2.0
+  ranking_negatives: 16

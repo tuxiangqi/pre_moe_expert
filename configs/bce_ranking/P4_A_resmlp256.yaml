@@ -1,0 +1,9 @@
+base: ../router_study/P4_A_resmlp256.yaml
+loss:
+  type: bce_ranking
+  positive_weight: 1.0
+  negative_weight: 1.0
+  bce_weight: 1.0
+  ranking_weight: 0.1
+  ranking_negatives: 16
+  ranking_margin: 1.0

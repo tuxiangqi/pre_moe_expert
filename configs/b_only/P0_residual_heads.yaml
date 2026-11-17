@@ -1,0 +1,14 @@
+base: ../router_study/P0_residual_heads.yaml
+loss:
+  type: bce_ranking
+  positive_weight: 1.0
+  negative_weight: 1.0
+  bce_weight: 1.0
+  ranking_weight: 0.1
+  ranking_negatives: 16
+  ranking_margin: 1.0
+data:
+  num_workers: 8
+  prefetch_factor: 4
+training:
+  batch_size: 512

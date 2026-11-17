@@ -1,0 +1,10 @@
+models:
+  mlp192: ../P4_A_mlp192.yaml
+  resmlp256: ../P4_A_resmlp256.yaml
+  frozen: ../P4_A_frozen.yaml
+  router_res32: ../P4_A_router_res32.yaml
+  router_res64: ../P4_A_router_res64.yaml
+  router_res128: ../P4_A_router_res128.yaml
+  heads: ../P4_A_heads.yaml
+  residual_heads: ../P4_A_residual_heads.yaml
+  adapter64: ../P4_A_adapter64.yaml

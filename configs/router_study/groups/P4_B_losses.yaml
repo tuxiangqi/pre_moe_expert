@@ -1,0 +1,6 @@
+models:
+  bce: ../P4_B_mlp192_bce.yaml
+  weighted_bce: ../P4_B_mlp192_weighted_bce.yaml
+  bce_ranking: ../P4_B_mlp192_bce_ranking.yaml
+  bce_kl: ../P4_B_mlp192_bce_kl.yaml
+  ranking_kl: ../P4_B_mlp192_ranking_kl.yaml

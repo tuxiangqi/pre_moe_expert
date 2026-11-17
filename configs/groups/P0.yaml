@@ -1,0 +1,3 @@
+models:
+  E1_P0: ../e18_batch128/E1_P0.yaml
+  E2_P0: ../e18_batch128/E2_P0.yaml

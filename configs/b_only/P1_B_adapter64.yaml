@@ -1,0 +1,14 @@
+base: ../router_study/P1_B_adapter64.yaml
+loss:
+  type: bce_ranking
+  positive_weight: 1.0
+  negative_weight: 1.0
+  bce_weight: 1.0
+  ranking_weight: 0.1
+  ranking_negatives: 16
+  ranking_margin: 1.0
+data:
+  num_workers: 4
+  prefetch_factor: 2
+training:
+  batch_size: 128

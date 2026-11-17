@@ -1,0 +1,9 @@
+base: ../e18_batch128/common.yaml
+prediction:
+  module: P3
+  scheme: A
+model:
+  type: router_residual
+  residual_width: 64
+loss:
+  type: bce

@@ -1,0 +1,7 @@
+models:
+  mlp192: ../P0_mlp192.yaml
+  heads: ../P0_heads.yaml
+  residual_heads: ../P0_residual_heads.yaml
+  router_res64: ../P0_router_res64.yaml
+  adapter64: ../P0_adapter64.yaml
+  frozen: ../P0_frozen.yaml

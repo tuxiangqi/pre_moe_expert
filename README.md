@@ -52,3 +52,157 @@ PYTHONPATH=. .venv/bin/python scripts/prepare_cache.py \
 scheme A 的 P1/P2/P3/P4 分别使用 `hidden_s0/s2/s4/s6`，scheme B 使用 `hidden_s1/s3/s5/s7`。在新实验 YAML 的 `data` 中设置 `cache_root: /path/to/cache`。缺失的缓存按请求回退原始数据，支持分批准备；已存在但形状或类型错误的缓存直接报错。缓存文件以临时文件写完后原子发布，不改写原始数据。每 token 缓存成本为 P0 1024 字节、每个 hidden slot 4096 字节；应先核算磁盘容量。
 
 worker 是 DataLoader 子进程，与 OMP 计算线程不同。当前每任务 8 CPU、4 worker，`prefetch_factor: 8` 已预取 32 个 batch；不要仅因为申请了 256GB 内存就继续增大预取。建议在相同数据和 batch 上逐项比较 worker=2/4/6/8 的稳定吞吐，再决定是否增加 CPU 申请。共享存储带宽饱和后，更多 worker 可能使读取更慢。batch 增大会改变优化步数和训练轨迹，应作为独立实验。
+
+## 同卡多架构训练（独立工作树版本）
+
+新的 `train_group.py` 将同一模块、同一输入的一组网络放在一张 GPU 上。在训练、验证、测试三个阶段，每批输入只读取并搬到 GPU 一次，随后依次运行各网络。网络参数、梯度、优化器、学习率调度器和最佳验证分数各自独立。它们同时常驻显存，不要求 CUDA kernel 同时执行。模型越多计算越多，实际加速需要在 A100 上测量。
+
+原有模型接口已经支持动态加载内置 `model.type`。现在也支持 YAML 指定自定义 Python 文件：
+
+```yaml
+model:
+  file: ../../custom_models/model.py  # 相对于声明此字段的 YAML，而非当前工作目录
+  width: 512
+  layers: 3
+  dropout: 0.1
+```
+
+该 Python 文件实现 `build(config, module, model_path)`，返回 `torch.nn.Module`。框架把完整 `model` 配置传入 build，模型自行解释层数、隐藏宽度等字段，不需要修改训练器或注册表。自定义文件会作为 Python 代码执行，应使用自己的可信文件。可直接复用 `moe_prediction.models` 内的组件。
+
+接口约定：`forward(batch)` 返回 `[B,T,8,256]` logits，不修改共享 batch，也不缓存跨 batch 的隐藏状态。P0 输入为 `token_ids: [B,T]` 和 `previous_logits: [B,T,256]`；P1–P4 输入为 `hidden: [B,T,2048]`。标签为 `target_ids: [B,T,8,8]`，另有 `[B,T]` 的 phase 和 mask。序列边界和 mask 语义保持原样。A/B 分别选择已有定义的不同 hidden slot。
+
+`configs/groups/` 提供九个分组：P0、P1_A/B、P2_A/B、P3_A/B、P4_A/B；将现有 18 个 batch128 实验配为每组两个架构。后续可在一组中增加任意数量的独立模型 YAML，例如：
+
+```yaml
+models:
+  mlp192: ../e18_batch128/E3_P1.yaml
+  resmlp256: ../e18_batch128/E5_P1.yaml
+  my_architecture: ../my_models/p1_a.yaml
+```
+
+同组要求 seed、device、完整 data/prediction 配置、batch_size、epochs、bf16 一致，不一致时启动前报错；模型架构、宽度、层数、loss、学习率、weight decay、梯度裁剪、调度器可不同。成员名称须为合法 Python 标识符。组内使用可重现的公共随机流；带 dropout 的模型，改变组成员或顺序会改变随机数消耗，不能声称与单独训练逐位一致。相同组配置的断点恢复会保存和恢复随机状态。
+
+从新工作树根目录运行：
+
+```bash
+uv sync --locked
+uv run --locked python train_group.py --config configs/groups/P1_A.yaml --dry-run
+uv run --locked python train_group.py --config configs/groups/P1_A.yaml --output runs/my_group/P1_A
+uv run --locked python train_group.py --config configs/groups/P1_A.yaml --output runs/my_group/P1_A --resume
+mkdir -p runs/slurm
+sbatch scripts/grouped.sbatch
+```
+
+Slurm 默认九组、最多四组并发，每组一张 GPU、8 CPU、256GB 内存，OMP 线程数 1，DataLoader worker 数沿用组成员的 YAML。它使用提交目录作为项目根，因此必须在新工作树根目录提交。新任务不会接管、取消或恢复旧入口的任务；旧单模型 checkpoint 与组 checkpoint 格式不同。
+
+所有新分组训练输出限制在本工作树内，拒绝指向项目之外的路径（包含跳转到外部的软链接）。默认 `runs/grouped/<组名>/`；Slurm 为 `runs/grouped_<数组ID>/<组名>/`。每组包含：
+
+- `group.yaml`：本组完整配置；`last.pt`：所有模型、优化器、随机状态、epoch 和下一 batch 的统一恢复点。
+- `<模型名>/config.yaml`、`splits.json`、`metrics.jsonl`、`best.pt`、`results.json`：每个模型的配置、划分、每轮指标、最佳模型及最终验证/测试结果。
+- `summary.json`：本组各模型最终结果；进度和错误写入标准输出，Slurm 日志在项目的 `runs/slurm/`。
+
+默认每 30 分钟以及每轮结束写入组 checkpoint；组成员必须整体恢复。`best.pt` 用于评估和推理，恢复训练使用组根目录的 `last.pt`。已有非空结果目录需要显式 `--resume`，避免覆盖。OOM 或某个模型失败会令该组失败，重新启动时回到最近的统一恢复点。
+
+## Router 架构与 Loss 实验
+
+新增架构继续使用现有 Dataset、Trainer、分组训练和 `[B,T,8,256]` 输出约定。原有 MLP-192、ResMLP-256 配置与历史结果保留。
+
+| `model.type` | 实现 | 配置 |
+| --- | --- | --- |
+| `frozen_router` | 八个目标层的原始 gate 权重直接映射当前输入，只评估 | 无可训练参数 |
+| `router_residual` | Frozen logits 加可训练 MLP 修正，输出层零初始化 | `residual_width: 32/64/128` |
+| `layer_heads` | 共享特征提取器后接八个独立 MLP head | `width`, `layers`, `head_width`, `head_residual` |
+| `router_adapter` | 输入 hidden 加 bottleneck Adapter 修正，再经冻结 gate | `adapter_rank: 64` |
+
+只读取目标八层的 `mlp.gate.weight`，不加载完整语言模型。目标层仍为 P0 的 0–7、P1 的 8–15，依此至 P4 的 32–39。这里直接应用原始线性 gate，不额外引入原语言模型的层归一化或中间计算；Frozen Baseline 衡量的是当前输入对后续 gate 的跨层迁移能力。
+
+P0 的 Frozen 主分支只对当前 token 的 2048 维冻结 embedding 应用 gate，等价于为历史输入的列补零。P0 的 Residual、Adapter 和 Layer Heads 分支使用完整的 `[embedding, previous_layer39_logits]` 2304 维输入。Residual 修正八层 logits，Adapter 修正共享的 2048 维特征。所有新增 P0 网络都是逐 token 网络，不引入新的序列状态。P1–P4 的 scheme A/B 继续分别读取 `[3,11,19,27]` / `[4,12,20,28]`。
+
+| `loss.type` | 定义 | 主要配置 |
+| --- | --- | --- |
+| `bce` | 原有多标签 BCE | `positive_weight`, `negative_weight` |
+| `weighted_bce` | 正负项分别加权，示例为 31:1 | `positive_weight: 31`, `negative_weight: 1` |
+| `bce_ranking` | BCE + hard-negative pairwise softplus 排序 | `bce_weight`, `ranking_weight`, `ranking_negatives`, `ranking_margin` |
+| `bce_kl` | BCE + `KL(teacher || student)` | `bce_weight`, `kl_weight`, `temperature` |
+| `ranking_kl` | Ranking + KL，不含 BCE | `ranking_weight`, `kl_weight`, `temperature` |
+
+Ranking 默认取分数最高的 16 个非真实专家，与真实八个专家两两比较，计算 `softplus(margin + negative_score - positive_score)` 的均值。KL 使用同一 token、同一目标层完整 256 维教师 logits，temperature softmax 并乘 `temperature²`。各项按层/专家或正负配对平均，最后按有效 token 平均，padding 不参与 Loss。`weight` 可整体缩放损失。
+
+只有包含 KL 的组才开启 `teacher_logits` 读取；普通 BCE 实验不额外读取教师数据。教师取当前 token 的目标八层原始分数，不使用上一 token logits，也不使用 Top-8 标签替代。KL 会增加完整分数文件的 I/O，现有单层 P0 紧凑输入缓存不能替代教师数据。这些是可配置的基线实现，不声称逐项复现 PROBE、LES 或 SeqMoE 的论文配方。
+
+`configs/router_study/groups/` 提供 18 组：九种模块/输入分别具有 `*_architectures.yaml` 和 `*_losses.yaml`。架构组固定 BCE，比较 Frozen、Residual 32/64/128、普通/Residual Heads、Adapter64 和原有可用 MLP/ResMLP；Loss 组固定 MLP-192 比较五种监督。P0 不额外添加 ResMLP-256 或新序列模型。没有做架构与 Loss 的全组合搜索，其他搭配可直接修改独立 YAML。
+
+从本工作树根目录运行：
+
+```bash
+uv run --locked python train_group.py --config configs/router_study/groups/P1_A_architectures.yaml --dry-run
+PYTHONPATH=. uv run --locked python scripts/preflight_router_study.py \
+  --config configs/router_study/groups/P1_A_losses.yaml --device cuda \
+  --output runs/router_preflight/P1_A_losses_cuda.json
+uv run --locked python train_group.py \
+  --config configs/router_study/groups/P1_A_architectures.yaml \
+  --output runs/router_study/P1_A_architectures
+# 按组顺序执行，直接复用现有分组 Trainer：
+uv run --locked python run_model_suite.py \
+  configs/router_study/groups/P1_A_architectures.yaml \
+  configs/router_study/groups/P1_A_losses.yaml --output runs/router_study
+```
+
+批量入口失败后继续其他组，在 `suite_status.json` 记录状态；`--resume` 恢复最近的组 checkpoint，完整完成的组跳过。所有新分组结果保存在本项目内部。需要提交全部分组时：
+
+```bash
+mkdir -p runs/slurm
+sbatch scripts/router_study.sbatch
+```
+
+Slurm 为 18 个数组任务，最多四组并发，每组一张 GPU；结果在本项目 `runs/router_study_<数组ID>/`。可用 `SUITE_OUTPUT=runs/<已有目录>` 指定本项目内的恢复目录。同组所有模型常驻显存，应先在目标卡检查显存和吞吐，再决定是否拆分组。
+
+所有评估输出 All/Decode 的整体与逐层 Recall@8、@12、@16；分母始终为真实八个专家，而非预测数量 K。仍按验证 Decode Recall@8 选择每个模型的 best，测试集不参与选择。批量入口写出 `comparison.csv`，包含架构、输入、Loss 完整配置及全部指标。只汇总结果并只读纳入历史 baseline：
+
+```bash
+uv run --locked python run_model_suite.py --summarize-only \
+  --output runs/router_study --include-results /path/to/historical/baselines
+```
+
+历史结果缺少 Recall@12/16 时对应列留空，不推算、不覆盖；补齐需用旧 best checkpoint 重新评估。
+
+## 默认轮数与早停
+
+新工作树默认最多训练 50 个 epoch（冒烟测试仍显式限定为 1 个），每轮完整验证后监控验证集 **Decode Recall@8**，分数越高越好。默认配置：
+
+```yaml
+training:
+  epochs: 50
+  early_stopping:
+    enabled: true
+    patience: 5
+    min_delta: 0.0001
+```
+
+当验证分数超过早停参考分数加 `min_delta` 时，更新参考分数并清零计数；否则累计一次，连续 5 轮后停止。`min_delta` 为绝对 Recall 增量（0.0001 即 0.01 个百分点）。`best.pt` 按实际最高验证分数保存，即使改善小于 `min_delta` 也会保存；早停参考分数和实际 best 分开维护。并列分数不覆盖 best。
+
+单模型和同卡分组训练均支持早停。组内每个模型独立计数和停止；已停止模型不再训练或重复逐轮验证，其余模型继续，全部可训练模型停止后结束该组。Frozen Router 始终只评估。最后从各自 best 恢复参数再评估验证集和测试集。
+
+`last.pt` 保存早停参考分数、未改善轮数和停止状态，断点恢复不会重新计数或重新训练已停止模型。每轮指标也记录早停状态，日志输出 `early_stop` 事件。设置 `enabled: false` 可关闭早停。默认 cosine 调度仍以 `epochs` 上限为周期。
+
+这些配置变更只影响新工作树中新启动的训练，不影响原项目正在运行的任务。恢复仍要求使用 checkpoint 对应的完整配置；不要拿修改后的 50 轮配置直接恢复旧 3 轮任务，应使用旧任务保存的配置或启动新实验目录。
+
+## 当前五组 B 输入任务
+
+`configs/b_only/groups/` 只包含 P0、P1_B、P2_B、P3_B、P4_B。P0 保留原输入，后四组只采用 `[4,12,20,28]` 的 hidden。每组共用一个 DataLoader，batch128 × sequence16；8 个加载进程，每进程预取 4 批。`scripts/b_only.sbatch` 提交一个五元素数组，最多五卡并发，每项申请 1 GPU、12 CPU、256GB 内存。
+
+P0 有 10 个可训练模型和一个 Frozen 参考，其余每组有 11 个可训练模型和一个 Frozen 参考。包含 MLP192/512、可用的 ResMLP256、普通/Residual Heads、Router Residual32/64/128、Adapter64。训练统一 BCE+Ranking（默认权重0.1），Router Residual64 另比较0.03与0.3。沿用50轮上限及独立早停。
+
+真实 A100-SXM4-80GB 的整组驻留、三步训练及评估预检已通过：P0 峰值预留约10.85 GiB，其余每组约0.45 GiB。报告在 `runs/b_only_preflight/a100.json`。这是固定 batch/序列长度的小批次显存检查，不是完整训练效果或吞吐评测。
+
+本次作业数组为113503，旧训练113497及汇总113501已取消，旧结果保留。输出在 `runs/b_only_113503/<组名>/`，配置快照与资源记录在其根目录的 `submission.json`，Slurm 日志在 `runs/slurm/b-only-113503_<数组索引>.out/.err`。一个数组有一个总作业ID，但 squeue 可能将正在运行的元素分行显示。全部结束后可运行 `uv run --locked --no-sync python run_model_suite.py --summarize-only --output runs/b_only_113503` 生成总对比表。
+
+任务113503因48小时申请无法回填，已撤回；修正版数组为113504，结果目录为 `runs/b_only_113504/`。每次分配12小时，到期前120秒自动重新排队，使用同一目录最近的原子 checkpoint 继续，保留日志。
+
+按单一 squeue 作业要求，数组113504已撤回，改为单作业113509：`scripts/b_only_single.sbatch` 一次申请5卡/60CPU/1280GB，`scripts/run_b_only_single.py` 为五个训练进程分别设置唯一 CUDA_VISIBLE_DEVICES。每组仍独立共享8个DataLoader worker，输出在 `runs/b_only_single_113509/<组名>/`，各组日志在该目录的 `logs/`，总Slurm日志为 `runs/slurm/b-five-113509.out/.err`。到时整个作业重排队，完成的组跳过，未完成的组从最近checkpoint恢复。切换时无checkpoint，旧启动阶段进度从头运行，旧目录保留。
+
+当前正式作业为113510（单作业五卡）：按用户要求将五组batch从128改为512，未进行额外测试或benchmark，学习率、序列长度16、8个worker均不变。输出继续使用 `runs/b_only_single_113509/`，旧checkpoint备份为各组 `last.batch128.pt`。显式 `--allow-batch-size-change` 只允许恢复时改变batch，其他配置仍严格核对；checkpoint记录 `next_sample`，旧checkpoint按原batch换算，保证不因batch变化跳过数据。Slurm总日志为 `runs/slurm/b-five-113510.out/.err`。
+
+P1–P4数据加载卡顿诊断：worker内核CPU很高、磁盘读取无增长、节点compact_isolated计数剧增，怀疑NumPy大数组申请THP导致同步内存整理。五组启动器现为训练子进程设置 `NUMPY_MADVISE_HUGEPAGE=0`，其DataLoader worker继承该设置；不改节点全局THP策略，不改变数据数值、batch512或优化器。启动日志 `data_runtime` 记录实际NumPy大页开关，需结合修复后正式训练日志确认效果。
+
+当前保守恢复方案：P0维持batch512、8worker、预取4；P1_B–P4_B改回batch128、4worker、预取2。全部训练子进程关闭NumPy大页申请。显式恢复允许batch/worker/prefetch三项改变，样本游标和模型、优化器、早停状态保留，其他配置仍严格匹配。作业ID仍为113510，结果目录不变。此举优先恢复正常训练，不做额外超参数搜索。

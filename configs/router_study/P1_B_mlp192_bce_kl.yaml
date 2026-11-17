@@ -1,0 +1,12 @@
+base: ../e18_batch128/common.yaml
+prediction:
+  module: P1
+  scheme: B
+model:
+  type: mlp
+  width: 192
+  layers: 1
+loss:
+  type: bce_kl
+  kl_weight: 1.0
+  temperature: 2.0

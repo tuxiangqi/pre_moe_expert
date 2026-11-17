@@ -1,0 +1,8 @@
+base: ../e18_batch128/common.yaml
+prediction:
+  module: P0
+  scheme: A
+model:
+  type: frozen_router
+loss:
+  type: bce
