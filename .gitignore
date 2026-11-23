@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .venv/
 runs/
+archive
+.claude
+/cognitive_comp/tuxiangqi/workspace/pre_expert/.codex

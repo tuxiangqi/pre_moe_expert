@@ -39,6 +39,15 @@ sbatch scripts/train_prediction.sbatch P1 --config p1_example.yaml --output runs
 sbatch scripts/train_prediction.sbatch P1 --config p1_example.yaml --output runs/p1_example --resume
 ```
 
+也可以在一个 Slurm 作业内跑多个 P 模块，每个模块各占一张 GPU。以下示例分别申请四张和两张 GPU。
+
+```bash
+sbatch scripts/train_predictions.sbatch P0_1 P0_2 P1 P2
+sbatch --gres=gpu:hgx:2 --cpus-per-task=16 --mem=512G scripts/train_predictions.sbatch P3 P4
+```
+
+各组结果位于 `runs/moe_train_<作业号>/<P 模块>/`。作业日志和各组标准输出、错误日志都在 `runs/moe_train_<作业号>/slurm/<作业号>/`。
+
 ## 训练入口
 
 ```bash

@@ -40,6 +40,7 @@ for stream in out err; do
     fi
 done
 exec >>"$log_dir/slurm.out" 2>>"$log_dir/slurm.err"
+cp -- "${BASH_SOURCE[0]}" "$log_dir/submit.sbatch"
 
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export NUMPY_MADVISE_HUGEPAGE="${NUMPY_MADVISE_HUGEPAGE:-0}"
