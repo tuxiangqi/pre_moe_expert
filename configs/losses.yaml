@@ -1,0 +1,17 @@
+bce_ranking: &bce_ranking
+  type: bce_ranking
+  positive_weight: 1.0
+  negative_weight: 1.0
+  bce_weight: 1.0
+  ranking_weight: 0.1
+  ranking_negatives: 16
+  ranking_margin: 1.0
+
+bce_ranking_ce:
+  <<: *bce_ranking
+  type: bce_ranking_ce
+  ce_weight: 0.1
+
+bce_ranking_rank03:
+  <<: *bce_ranking
+  ranking_weight: 0.3

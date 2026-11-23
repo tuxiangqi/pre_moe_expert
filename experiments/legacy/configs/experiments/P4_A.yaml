@@ -1,0 +1,4 @@
+base: ../base.yaml
+prediction:
+  module: P4
+  scheme: A

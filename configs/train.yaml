@@ -1,0 +1,51 @@
+base: training.yaml
+includes:
+  data: data.yaml
+  losses: losses.yaml
+model_path: /cognitive_comp/tuxiangqi/models/Qwen3.6-35B-A3B-origin
+
+predictions:
+  P0_1: &history
+    models:
+      hidden_mlp512:
+        path: moe_prediction.models.hidden_mlp512
+        loss: bce_ranking
+      resmlp256:
+        path: &resmlp256 moe_prediction.models.resmlp256
+        loss: bce_ranking
+  P0_2: *history
+  P1: &intermediate
+    training:
+      scheduler: multistep
+      checkpoint_interval_seconds: 1800
+    models:
+      resmlp256:
+        path: *resmlp256
+        loss: bce_ranking_ce
+      feedback_hybrid:
+        path: moe_prediction.models.feedback_hybrid
+        loss: bce_ranking_ce
+      feedback_hidden_mlp512:
+        path: moe_prediction.models.feedback_hidden_mlp512
+        loss: bce_ranking_ce
+      feedback_router:
+        path: moe_prediction.models.feedback_router
+        loss: bce_ranking_ce
+      feedback_parallel:
+        path: moe_prediction.models.feedback_parallel
+        loss: bce_ranking_ce
+      router_residual128:
+        path: &router_residual128 moe_prediction.models.router_residual128
+        loss: bce_ranking_ce
+      router_residual128_ranking:
+        path: *router_residual128
+        loss: bce_ranking
+        training: &cosine
+          scheduler: cosine
+      router_residual64_rank03:
+        path: moe_prediction.models.router_residual64
+        loss: bce_ranking_rank03
+        training: *cosine
+  P2: *intermediate
+  P3: *intermediate
+  P4: *intermediate

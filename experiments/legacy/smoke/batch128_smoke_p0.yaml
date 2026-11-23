@@ -1,0 +1,8 @@
+base: ../configs/e18_batch128/E2_P0.yaml
+data:
+  max_requests_per_split: 1
+  max_tokens_per_request: 512
+training:
+  epochs: 1
+  checkpoint_interval_seconds: 0
+  log_interval_seconds: 1

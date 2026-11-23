@@ -1,0 +1,23 @@
+seed: 42
+device: cuda
+training:
+  batch_size: 128
+  shuffle_block_size: 4096
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  epochs: 50
+  optimizer: adamw
+  scheduler: cosine
+  bf16: true
+  gradient_clip: 1.0
+  log_interval_seconds: 60
+  checkpoint_interval_seconds: 300
+  early_stopping:
+    enabled: true
+    patience: 5
+    min_delta: 0.0001
+
+schedulers:
+  multistep:
+    lr_milestones: [6, 12, 18]
+    lr_gamma: 0.5

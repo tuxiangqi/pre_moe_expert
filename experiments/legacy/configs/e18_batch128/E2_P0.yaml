@@ -1,0 +1,3 @@
+base: common.yaml
+prediction: {module: P0, scheme: A}
+model: {type: gru, width: 128, layers: 1}

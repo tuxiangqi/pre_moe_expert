@@ -1,0 +1,6 @@
+root: /cognitive_comp/tuxiangqi/datas/moe_1120
+split: [0.8, 0.1, 0.1]
+train_phase: both
+sequence_length: 16
+num_workers: 4
+prefetch_factor: 2
