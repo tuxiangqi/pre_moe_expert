@@ -82,13 +82,13 @@ class TrainingTest(unittest.TestCase):
             'device': 'cpu',
             'training': {'bf16': False, 'epochs': 2, 'batch_size': 2, 'checkpoint_interval_seconds': 1e-12},
             'predictions': {'P0_2': {'models': {'resmlp256': {
-                'loss': 'bce_ranking_ce',
+                'loss': 'hard_bce_boundary',
                 'training': {'scheduler': 'multistep', 'lr_milestones': [1], 'lr_gamma': 0.25},
             }}}},
         }))
         configs = training_configs(config_path, prediction='P0_2')
         self.assertEqual(configs['hidden_mlp512']['loss']['type'], 'bce_ranking')
-        self.assertEqual(configs['resmlp256']['loss']['type'], 'bce_ranking_ce')
+        self.assertEqual(set(configs['resmlp256']['loss']['terms']), {'hard_weighted_bce', 'boundary_ranking'})
         resumed, uninterrupted = self.root / 'resumed', self.root / 'uninterrupted'
         previous_configs = {
             name: merge({key: value for key, value in cfg.items() if key != 'model_path'}, {

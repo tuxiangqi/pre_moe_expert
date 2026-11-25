@@ -22,7 +22,7 @@
 
 ## 提交到计算节点
 
-从项目根目录执行。每次提交一个 P 模块，默认在 `pos` 分区申请一张 HGX GPU。一个训练进程在这张卡上运行该模块的全部模型，共用每个数据划分的 DataLoader。
+从项目根目录执行。每次提交一个 P 模块，默认在 `pos` 分区申请一张 HGX GPU。一个训练进程在这张卡上运行该模块的全部模型，共用每个数据划分的 DataLoader。正式训练默认时限为 72 小时，可在 `sbatch` 提交时用 `--time` 覆盖。
 
 ```bash
 uv sync --locked
@@ -60,6 +60,20 @@ uv run python train.py --prediction P1 --output runs/P1_experiment --resume
 两个 P0 默认共训 MLP512 和 ResMLP256，P1–P4 各自默认共训八个实验，每次用 `--prediction` 启动一组。组内每个数据划分共用一个 DataLoader，每批数据传到 GPU 一次，组内模型依次完成更新。每个实验通过自己的 `loss` 引用一份损失配方，也可以在自己的 `training` 中覆盖学习率、调度器和早停。每个实验有独立的优化器、调度器、best 和早停状态。
 
 P1–P4 的 ResMLP256、四种两阶段反馈和阶梯版 Router Residual128 使用 BCE + 0.1 × Ranking + 0.1 × Top-8 等权 CE，学习率在第 6、12、18 轮结束后各减半。另一版 Router Residual128 和两个 P0 使用 cosine 与 BCE + 0.1 × Ranking。Router Residual64 使用同一 cosine 配方，Ranking 权重为 0.3。验证集 Decode Recall@8 决定 best 和逐模型早停，默认 patience 5、min_delta 0.0001。
+
+## 组合损失
+
+在 `configs/losses.yaml` 用 `terms` 列出需要的损失项。每项的 `weight` 乘在该项损失上，省略时为 1。模型在 `configs/train.yaml` 中通过 `loss` 选择配方。示例在原 BCE + Ranking 上再加一项 Boundary Ranking。
+
+```yaml
+bce_ranking_with_boundary:
+  terms:
+    bce: {weight: 1.0}
+    ranking: {weight: 0.1, negatives: 16, margin: 1.0}
+    boundary_ranking: {weight: 0.2, margin: 0.1}
+```
+
+`hard_weighted_bce` 对预测 Top-8 的错选和漏选专家使用 3 倍 BCE 权重，其余专家权重为 1。`boundary_ranking` 使用真实正例里 logits 最低的 4 个专家和真实负例里 logits 最高的 4 个专家，默认 `margin: 0.1`。两项均可单独使用，也可和 `bce`、`ranking`、`ce`、`kl` 组合。现有配方继续使用原有配置。
 
 ## 日志和续训
 

@@ -46,9 +46,10 @@ def comparable_configs(configs):
         training = dict(config['training'])
         if training['scheduler'] != 'multistep':
             training.pop('lr_milestones', None)
+        if training['scheduler'] not in ('multistep', 'step_lr'):
             training.pop('lr_gamma', None)
         loss = dict(config['loss'])
-        if loss['type'] != 'bce_ranking_ce':
+        if 'terms' not in loss and loss['type'] != 'bce_ranking_ce':
             loss.pop('ce_weight', None)
         comparable[name] = dict(config, data=data, model_path=model_path, training=training, loss=loss)
     return comparable

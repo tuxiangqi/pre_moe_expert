@@ -15,3 +15,22 @@ bce_ranking_ce:
 bce_ranking_rank03:
   <<: *bce_ranking
   ranking_weight: 0.3
+
+hard_weighted_bce:
+  terms:
+    hard_weighted_bce:
+      weight: 1.0
+
+boundary_ranking:
+  terms:
+    boundary_ranking:
+      weight: 1.0
+      margin: 0.1
+
+hard_bce_boundary:
+  terms:
+    hard_weighted_bce:
+      weight: 1.0
+    boundary_ranking:
+      weight: 0.1
+      margin: 0.1

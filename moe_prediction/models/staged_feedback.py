@@ -33,16 +33,20 @@ class RouterFeedback(nn.Module):
 
 
 class StagedFeedback(nn.Module):
-    def __init__(self, prediction, *, hidden_feedback=False, router_feedback=False):
+    def __init__(self, prediction, *, width=256, backbone_blocks=1, hidden_feedback=False, router_feedback=False):
         super().__init__()
         stage1_layers = STAGE1_LAYERS.get(prediction.target_start)
         if stage1_layers is None:
             raise ValueError('Staged feedback is supported for P1–P4')
-        width, hidden_width = 256, 512
+        hidden_width = 2 * width
         input_width = prediction.input_width
+        self.original_input_width = input_width - prediction.extra_input_width
         self.stage1_layers = stage1_layers
-        self.encoder = nn.Sequential(nn.LayerNorm(input_width), nn.Linear(input_width, width), nn.GELU())
+        self.encoder = nn.Sequential(nn.LayerNorm(self.original_input_width), nn.Linear(input_width, width), nn.GELU())
         self.backbone_residual = residual_transform(width, hidden_width)
+        self.extra_backbone_blocks = nn.ModuleList(
+            residual_transform(width, hidden_width) for _ in range(backbone_blocks - 1)
+        )
         self.head1 = nn.Linear(width, stage1_layers * 256)
         self.head2 = nn.Linear(width, (8 - stage1_layers) * 256)
         self.hidden_feedback = None
@@ -56,8 +60,14 @@ class StagedFeedback(nn.Module):
 
     def forward(self, batch):
         hidden = batch['hidden']
-        x = self.encoder(hidden.flatten(0, -2))
+        flat = hidden.flatten(0, -2)
+        x = self.encoder[0](flat[..., :self.original_input_width])
+        if flat.shape[-1] > self.original_input_width:
+            x = torch.cat((x, flat[..., self.original_input_width:]), dim=-1)
+        x = self.encoder[2](self.encoder[1](x))
         z = x + self.backbone_residual(x)
+        for block in self.extra_backbone_blocks:
+            z = z + block(z)
         stage1 = self.head1(z).reshape(-1, self.stage1_layers, 256)
 
         z2 = z

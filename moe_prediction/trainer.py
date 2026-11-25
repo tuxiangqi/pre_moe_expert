@@ -1,5 +1,6 @@
 """Train independent predictors against one shared input stream."""
 import json
+import math
 import random
 import time
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from .evaluator import evaluate_many, to_device
 from .loss import compute_loss, requires_teacher
 from .models import build_model
 from .models.features import InputFeatures
+from .models.router_history import RouterHistoryPredictor
 from .predictions import load_prediction
 
 
@@ -33,6 +35,10 @@ class Member:
     @property
     def loss(self):
         return self.config['loss']
+
+    @property
+    def schedule_by_step(self):
+        return self.config['training']['scheduler'] in ('cosine_steps', 'step_lr')
 
     def state_dict(self):
         return {
@@ -95,7 +101,11 @@ def build_loaders(cfg, prediction, device, teacher_logits):
 def build_member(cfg, directory, prediction, model_path, device):
     training = cfg['training']
     seed_all(cfg['seed'], device)
-    model = build_model(cfg['model'], prediction or cfg['prediction']['module'], model_path).to(device)
+    if cfg.get('router_history'):
+        model = RouterHistoryPredictor(cfg['model'], prediction, model_path)
+    else:
+        model = build_model(cfg['model'], prediction or cfg['prediction']['module'], model_path)
+    model = model.to(device)
     if training['optimizer'].lower() != 'adamw':
         raise ValueError('Only AdamW is supported')
     optimizer = torch.optim.AdamW(
@@ -105,6 +115,28 @@ def build_member(cfg, directory, prediction, model_path, device):
     schedule = training['scheduler']
     if schedule == 'cosine':
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=training['epochs'])
+    elif schedule == 'cosine_steps':
+        decay_steps = training['decay_steps']
+        min_factor = training['min_lr'] / training['learning_rate']
+        if decay_steps < 1 or not 0 <= min_factor <= 1:
+            raise ValueError('cosine_steps requires positive decay_steps and min_lr within [0, learning_rate]')
+
+        def lr_factor(step):
+            fraction = min(step / decay_steps, 1.0)
+            return min_factor + (1 - min_factor) * (1 + math.cos(math.pi * fraction)) / 2
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_factor)
+    elif schedule == 'step_lr':
+        step_size = training['step_size']
+        gamma = training['lr_gamma']
+        min_factor = training['min_lr'] / training['learning_rate']
+        if step_size < 1 or not 0 < gamma < 1 or not 0 <= min_factor <= 1:
+            raise ValueError('step_lr requires a positive step_size, 0 < lr_gamma < 1, and a valid min_lr')
+
+        def lr_factor(step):
+            return max(min_factor, gamma ** (step // step_size))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_factor)
     elif schedule == 'multistep':
         scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, training['lr_milestones'], gamma=training['lr_gamma'])
     elif schedule == 'none':
@@ -140,6 +172,8 @@ def train_epoch(active, loader, sampler, progress, features, device, amp, checkp
             loss.backward()
             torch.nn.utils.clip_grad_norm_(member.model.parameters(), member.config['training']['gradient_clip'])
             member.optimizer.step()
+            if member.schedule_by_step:
+                member.scheduler.step()
             totals[name] += loss.detach() * count
 
         now = time.monotonic()
@@ -179,7 +213,8 @@ def run_models(configs, output, resume=None):
     cfg = next(iter(configs.values()))
     training = cfg['training']
     for name, config in configs.items():
-        if any(config.get(key) != cfg.get(key) for key in ('seed', 'device', 'data', 'prediction', 'model_path')):
+        inputs = ('seed', 'device', 'data', 'prediction', 'model_path', 'router_history')
+        if any(config.get(key) != cfg.get(key) for key in inputs):
             raise ValueError(f'{name}: grouped models must share the same input and data settings')
         shared = ('batch_size', 'bf16', 'epochs', 'shuffle_block_size',
                   'log_interval_seconds', 'checkpoint_interval_seconds')
@@ -201,7 +236,7 @@ def run_models(configs, output, resume=None):
     loaders, sampler, splits = build_loaders(cfg, prediction, device,
                                              any(requires_teacher(config['loss']) for config in configs.values()))
     model_path = cfg.get('model_path', cfg['data'].get('model_path'))
-    features = InputFeatures(prediction, model_path).to(device)
+    features = InputFeatures(prediction, model_path, router_history=cfg.get('router_history', False)).to(device)
     grouped = len(configs) > 1
     members = {name: build_member(config, out / name if grouped else out, prediction, model_path, device)
                for name, config in configs.items()}
@@ -238,7 +273,7 @@ def run_models(configs, output, resume=None):
                 'best_validation_decode_recall_at_8': member.best,
                 'early_stopping': member.early.state_dict(),
             }
-            if member.scheduler:
+            if member.scheduler and not member.schedule_by_step:
                 member.scheduler.step()
             if improved:
                 save_checkpoint(member.directory / 'best.pt', {

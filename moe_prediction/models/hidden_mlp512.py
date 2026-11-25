@@ -3,14 +3,13 @@ from torch import nn
 
 
 class HiddenMLP512(nn.Module):
-    def __init__(self, input_width):
+    def __init__(self, input_width, width=512, depth=1):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_width, 512),
-            nn.GELU(),
-            nn.Dropout(0.1),
-            nn.Linear(512, 8 * 256),
-        )
+        layers = []
+        for _ in range(depth):
+            layers.extend((nn.Linear(input_width, width), nn.GELU(), nn.Dropout(0.1)))
+            input_width = width
+        self.net = nn.Sequential(*layers, nn.Linear(width, 8 * 256))
 
     def forward(self, batch):
         hidden = batch['hidden']

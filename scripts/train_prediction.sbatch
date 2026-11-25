@@ -6,7 +6,7 @@
 #SBATCH --gres=gpu:hgx:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=256G
-#SBATCH --time=12:00:00
+#SBATCH --time=3-00:00:00
 #SBATCH --output=runs/slurm/moe-train-%j.out
 #SBATCH --error=runs/slurm/moe-train-%j.err
 set -euo pipefail
