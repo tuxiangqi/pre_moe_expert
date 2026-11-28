@@ -30,7 +30,8 @@ def training_configs(path, *, prediction=None):
         if prediction not in tasks:
             raise ValueError(f'Select a prediction with --prediction (choices: {", ".join(tasks)})')
         cfg = merge(cfg, tasks[prediction])
-        cfg['prediction'] = {'module': prediction}
+        pred_cfg = cfg.get('prediction')
+        cfg['prediction'] = {**(pred_cfg if isinstance(pred_cfg, dict) else {}), 'module': prediction}
         cfg.setdefault('output_dir', f'runs/{prediction}')
     models = cfg.pop('models', None)
     if models is None:

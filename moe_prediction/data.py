@@ -52,7 +52,8 @@ class RoutingDataset(Dataset):
         if prediction is None and str(module).upper() in ('P0_1', 'P0_2'):
             prediction = load_prediction(module)
         target_start = prediction.target_start if prediction else int(str(module).upper().removeprefix('P')) * 8
-        if not 0 <= target_start <= 32 or scheme not in ('A', 'B'):
+        num_target_layers = prediction.num_target_layers if prediction else 8
+        if num_target_layers < 1 or target_start < 0 or target_start + num_target_layers > 40 or scheme not in ('A', 'B'):
             raise ValueError('Invalid module or scheme')
         self.routing_history = prediction is None and target_start == 0
         self.previous_hidden = prediction is not None and prediction.previous_token
@@ -63,7 +64,7 @@ class RoutingDataset(Dataset):
             hidden_layer = prediction.hidden_layer
         elif not self.routing_history:
             hidden_layer = target_start - (5 if scheme == 'A' else 4)
-        self.target_layers = slice(target_start, target_start + 8)
+        self.target_layers = slice(target_start, target_start + num_target_layers)
         self.sequence_length = sequence_length
         self.requests, self.ends = [], []
         self.cache_root = Path(cache_root) if cache_root else None

@@ -1,0 +1,87 @@
+base: training.yaml
+includes:
+  data: data.yaml
+  losses: losses.yaml
+model_path: /cognitive_comp/tuxiangqi/models/Qwen3.6-35B-A3B-origin
+router_history: true
+
+data:
+  sequence_length: 64
+
+_stride2_training: &stride2_training
+  batch_size: 128
+  shuffle_block_size: 1024
+  learning_rate: 0.0002
+  weight_decay: 0.01
+  epochs: 50
+  optimizer: adamw
+  scheduler: step_lr
+  bf16: true
+  gradient_clip: 1.0
+  log_interval_seconds: 60
+  checkpoint_interval_seconds: 300
+  early_stopping:
+    enabled: true
+    patience: 5
+    min_delta: 0.0001
+  min_lr: 2.0e-05
+  step_size: 62500
+  lr_gamma: 0.5
+
+_base_loss: &base_loss
+  terms:
+    hard_weighted_bce:
+      weight: 1.0
+    ranking:
+      weight: 0.1
+      negatives: 16
+      margin: 1.0
+
+_p0_models: &p0_models
+  p0_preln_depth_gru:
+    path: moe_prediction.models.p0_progressive:p0_preln_depth_gru
+    loss: *base_loss
+  p0_preln_gru_attn:
+    path: moe_prediction.models.p0_progressive:p0_preln_gru_attn
+    loss: *base_loss
+
+_mid_models: &mid_models
+  staged_gru_hybrid:
+    path: moe_prediction.models.p_gru:staged_gru_hybrid
+    loss: *base_loss
+  staged_gru_attn:
+    path: moe_prediction.models.p_gru:staged_gru_attn
+    loss: *base_loss
+  preln_depth_gru:
+    path: moe_prediction.models.p_gru:preln_depth_gru
+    loss: *base_loss
+
+predictions:
+  P0_s2:
+    prediction: {target_start: 0, num_target_layers: 2, hidden_layer: 39, previous_token: true, token_embedding: true}
+    training: *stride2_training
+    models: *p0_models
+  S2_L4:
+    prediction: {target_start: 4, num_target_layers: 2, hidden_layer: 2}
+    training: *stride2_training
+    models: *mid_models
+  S2_L8:
+    prediction: {target_start: 8, num_target_layers: 2, hidden_layer: 6}
+    training: *stride2_training
+    models: *mid_models
+  S2_L16:
+    prediction: {target_start: 16, num_target_layers: 2, hidden_layer: 14}
+    training: *stride2_training
+    models: *mid_models
+  S2_L24:
+    prediction: {target_start: 24, num_target_layers: 2, hidden_layer: 22}
+    training: *stride2_training
+    models: *mid_models
+  S2_L32:
+    prediction: {target_start: 32, num_target_layers: 2, hidden_layer: 30}
+    training: *stride2_training
+    models: *mid_models
+  S2_L38:
+    prediction: {target_start: 38, num_target_layers: 2, hidden_layer: 36}
+    training: *stride2_training
+    models: *mid_models

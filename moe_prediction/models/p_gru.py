@@ -91,9 +91,14 @@ class StagedGRUHybrid(nn.Module):
         dropout=0.1,
     ):
         super().__init__()
-        stage1_layers = STAGE1_LAYERS.get(prediction.target_start)
-        if stage1_layers is None:
-            raise ValueError('StagedGRUHybrid is supported for P1-P4')
+        num_layers = getattr(prediction, 'num_target_layers', 8)
+        if num_layers == 8 and prediction.target_start in STAGE1_LAYERS:
+            stage1_layers = STAGE1_LAYERS[prediction.target_start]
+        elif num_layers >= 2:
+            stage1_layers = num_layers // 2
+        else:
+            raise ValueError('StagedGRUHybrid requires at least 2 target layers')
+        self.num_layers = num_layers
         self.stage1_layers = stage1_layers
         hidden_width = 2 * width
         base_width = prediction.input_width - prediction.extra_input_width
@@ -105,7 +110,7 @@ class StagedGRUHybrid(nn.Module):
             residual_transform(width, hidden_width) for _ in range(backbone_blocks)
         )
         self.head1 = nn.Linear(width, stage1_layers * 256)
-        self.head2 = nn.Linear(width, (8 - stage1_layers) * 256)
+        self.head2 = nn.Linear(width, (num_layers - stage1_layers) * 256)
         self.hidden_feedback = residual_transform(width, hidden_width)
         self.g_h = nn.Parameter(torch.tensor(-3.0))
         self.router_feedback = RouterFeedback(stage1_layers, width)
@@ -122,8 +127,8 @@ class StagedGRUHybrid(nn.Module):
         stage1 = self.head1(flat).reshape(-1, self.stage1_layers, 256)
         z2 = flat + self.g_h.sigmoid() * self.hidden_feedback(flat)
         z2 = z2 + self.g_r.sigmoid() * self.router_feedback(stage1)
-        stage2 = self.head2(z2).reshape(-1, 8 - self.stage1_layers, 256)
-        return torch.cat((stage1, stage2), dim=1).reshape(*hidden.shape[:-1], 8, 256)
+        stage2 = self.head2(z2).reshape(-1, self.num_layers - self.stage1_layers, 256)
+        return torch.cat((stage1, stage2), dim=1).reshape(*hidden.shape[:-1], self.num_layers, 256)
 
 
 class PreLNDepthGRU(nn.Module):
@@ -131,20 +136,21 @@ class PreLNDepthGRU(nn.Module):
 
     def __init__(self, prediction, *, width=304, depth=6, gru_layers=1, dropout=0.1):
         super().__init__()
+        self.num_layers = getattr(prediction, 'num_target_layers', 8)
         base_width = prediction.input_width - prediction.extra_input_width
         self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width)
         self.temporal = CausalGRUResidual(width, num_layers=gru_layers, dropout=dropout)
         self.blocks = nn.ModuleList(
             PreLNResBlock(width, width, dropout=dropout) for _ in range(depth)
         )
-        self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 8 * 256))
+        self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, self.num_layers * 256))
 
     def forward(self, batch):
         hidden = batch['hidden']
         z = self.temporal(self.encoder(hidden))
         for block in self.blocks:
             z = block(z)
-        return self.head(z).reshape(*hidden.shape[:-1], 8, 256)
+        return self.head(z).reshape(*hidden.shape[:-1], self.num_layers, 256)
 
 
 def build_staged_gru(

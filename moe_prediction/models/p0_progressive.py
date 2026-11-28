@@ -53,6 +53,25 @@ class CausalSelfAttentionResidual(nn.Module):
         return z + self.gate.sigmoid() * out
 
 
+def _resolve_exits(exits, num_layers):
+    exits = tuple(exits)
+    if sum(count for _, count in exits) == num_layers:
+        return exits
+    if num_layers < 1:
+        raise ValueError('num_target_layers must be at least 1')
+    if len(exits) == 1:
+        return ((exits[0][0], num_layers),)
+    if num_layers < len(exits):
+        return tuple((block_idx, 1) for block_idx, _ in exits[-num_layers:])
+    total = sum(count for _, count in exits)
+    counts = [max(1, (num_layers * count) // total) for _, count in exits]
+    diff = num_layers - sum(counts)
+    for i in range(abs(diff)):
+        idx = -(i % len(counts)) - 1
+        counts[idx] += 1 if diff > 0 else -1
+    return tuple((block_idx, count) for (block_idx, _), count in zip(exits, counts))
+
+
 class P0ProgressiveResMLP(nn.Module):
     """Dual-norm gated-fusion Pre-LN ResMLP with optional causal GRU/Attention and progressive layer exits."""
 
@@ -70,8 +89,10 @@ class P0ProgressiveResMLP(nn.Module):
         attn_heads=8,
     ):
         super().__init__()
-        if sum(count for _, count in exits) != 8:
-            raise ValueError('Progressive exits must cover exactly 8 target layers')
+        num_layers = getattr(prediction, 'num_target_layers', 8)
+        exits = _resolve_exits(exits, num_layers)
+        if sum(count for _, count in exits) != num_layers:
+            raise ValueError(f'Progressive exits must cover exactly {num_layers} target layers')
         if any(not 1 <= block_idx <= depth for block_idx, _ in exits):
             raise ValueError('Exit block indices must lie within [1, depth]')
 

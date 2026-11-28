@@ -19,7 +19,7 @@ from .loss import compute_loss, requires_teacher
 from .models import build_model
 from .models.features import InputFeatures
 from .models.router_history import RouterHistoryPredictor
-from .predictions import load_prediction
+from .predictions import resolve_prediction
 
 
 @dataclass
@@ -221,7 +221,7 @@ def run_models(configs, output, resume=None):
         if any(config['training'].get(key) != training.get(key) for key in shared):
             raise ValueError(f'{name}: grouped models must share the same batching and epoch settings')
     module = cfg['prediction']['module']
-    prediction = None if 'scheme' in cfg['prediction'] else load_prediction(module)
+    prediction = None if 'scheme' in cfg['prediction'] else resolve_prediction(cfg['prediction'])
     device_name = cfg['device']
     device = torch.device(('cuda' if torch.cuda.is_available() else 'cpu') if device_name == 'auto' else device_name)
     amp = training['bf16']

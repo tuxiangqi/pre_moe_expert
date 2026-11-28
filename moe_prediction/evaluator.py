@@ -21,10 +21,14 @@ def evaluate(model, loader, device, loss_config, amp):
 def evaluate_many(models, loader, device, amp, features=None):
     for model, _ in models.values():
         model.eval()
-    counts = {name: torch.zeros((2, 8), dtype=torch.int64, device=device) for name in models}
+    counts = None
+    num_layers = 8
     losses = {name: torch.zeros((), dtype=torch.float64, device=device) for name in models}
     tokens = [0, 0]
     for batch in loader:
+        if counts is None:
+            num_layers = batch['target_ids'].shape[-2]
+            counts = {name: torch.zeros((2, num_layers), dtype=torch.int64, device=device) for name in models}
         valid = batch['mask']
         decode = valid & (batch['phase'] == 1)
         count = int(valid.sum())
@@ -41,6 +45,8 @@ def evaluate_many(models, loader, device, amp, features=None):
             hits = recall_at_8_hits(logits, batch['target_ids'])
             counts[name] += (hits.unsqueeze(0) * masks).sum(dim=(1, 2))
             losses[name] += loss * count
+    if counts is None:
+        counts = {name: torch.zeros((2, num_layers), dtype=torch.int64, device=device) for name in models}
     results = {}
     for name in models:
         result = {'loss': (losses[name] / tokens[0]).item() if tokens[0] else None}
@@ -48,7 +54,7 @@ def evaluate_many(models, loader, device, amp, features=None):
             layers = (hits.double() / (8 * count)).tolist() if count else None
             result[subset] = {
                 'tokens': count,
-                'recall_at_8': sum(layers) / 8 if layers is not None else None,
+                'recall_at_8': sum(layers) / num_layers if layers is not None else None,
                 'per_layer_recall_at_8': layers,
             }
         results[name] = result

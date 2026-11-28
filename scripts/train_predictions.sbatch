@@ -40,6 +40,7 @@ for index in "${!predictions[@]}"; do
     gpu=${gpus[index]}
     printf 'Starting %s on GPU %s\n' "$prediction" "$gpu"
     CUDA_VISIBLE_DEVICES="$gpu" .venv/bin/python -u train.py \
+        ${CONFIG:+--config "$CONFIG"} \
         --prediction "$prediction" --output "$output/$prediction" \
         >"$log_dir/$prediction.out" 2>"$log_dir/$prediction.err" &
     pids+=("$!")
