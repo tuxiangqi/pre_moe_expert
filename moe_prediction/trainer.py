@@ -20,6 +20,7 @@ from .models import build_model
 from .models.features import InputFeatures
 from .models.router_history import RouterHistoryPredictor
 from .predictions import resolve_prediction
+from .run_info import write_run_meta
 
 
 @dataclass
@@ -245,6 +246,7 @@ def run_models(configs, output, resume=None):
         member.directory.mkdir(exist_ok=True)
         (member.directory / 'config.yaml').write_text(yaml.safe_dump(member.config, sort_keys=False))
     (out / 'splits.json').write_text(json.dumps(splits, indent=2))
+    write_run_meta(out, extra={'prediction': module, 'models': list(members)})
 
     def checkpoint(state):
         save_progress(last_path, members, splits, state, device)

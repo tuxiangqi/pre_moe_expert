@@ -19,8 +19,14 @@ prediction=$1
 shift
 
 cd "${SLURM_SUBMIT_DIR:?Submit this script with sbatch from the project root}"
+# shellcheck source=scripts/run_env.sh
+source scripts/run_env.sh
+
+export RUN_HOST_IP=$(detect_host_ip)
+export RUN_GIT_TAG=$(detect_git_tag .)
+
 job_id=$SLURM_JOB_ID
-output="runs/${prediction}_${job_id}"
+output="runs/${prediction}_${job_id}_${RUN_HOST_IP}_${RUN_GIT_TAG}"
 train_args=()
 while (( $# )); do
     case "$1" in

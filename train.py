@@ -1,6 +1,9 @@
 import argparse
 
+from pathlib import Path
+
 from moe_prediction.config import DEFAULT_TRAINING_CONFIG, training_configs
+from moe_prediction.run_info import default_output_dir
 from moe_prediction.trainer import run_models
 
 
@@ -16,7 +19,13 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     cfg = next(iter(configs.values()))
-    run_models(configs, args.output or cfg['output_dir'], args.resume)
+    if args.output:
+        output = args.output
+    elif args.resume and (Path(cfg['output_dir']) / 'last.pt').exists():
+        output = cfg['output_dir']
+    else:
+        output = default_output_dir(cfg['output_dir'])
+    run_models(configs, output, args.resume)
 
 
 if __name__ == '__main__':

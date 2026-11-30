@@ -7,7 +7,9 @@
 | [data.yaml](configs/data.yaml) | 数据目录 `root`、请求划分、序列长度和读取参数 |
 | [training.yaml](configs/training.yaml) | 公共训练参数和学习率调度设置 |
 | [losses.yaml](configs/losses.yaml) | 各个损失配方的类型、权重和参数 |
-| [train.yaml](configs/train.yaml) | 训练入口，列出每个 P 的模型实验，并引用数据、训练和损失配置。预训练权重目录由 `model_path` 设置 |
+| [train.yaml](configs/train.yaml) | 8 层预测入口，列出每个 P 的模型实验，并引用数据、训练和损失配置。预训练权重目录由 `model_path` 设置 |
+| [train_stride4.yaml](configs/train_stride4.yaml) | 全 40 层数据上的 4 层跨层预测配置（`P0_s4` 及 `S4_L4`–`S4_L36`） |
+| [train_stride2.yaml](configs/train_stride2.yaml) | 全 40 层数据上的 2 层跨层预测配置（`P0_s2` 及 `S2_L4`–`S2_L38`） |
 
 | 配置 | 模型输入（零起始层号） | 八个目标层 |
 |---|---|---|
@@ -30,7 +32,7 @@ mkdir -p runs/slurm
 sbatch scripts/train_prediction.sbatch P1
 ```
 
-默认使用 `configs/train.yaml`，训练结果写入 `runs/P1_<作业号>/`。日志位于训练输出目录下的 `slurm/<作业号>/slurm.out` 和 `slurm.err`。`runs/slurm/` 用于接收 Slurm 启动阶段的临时日志，作业开始后会将它们移入对应目录。
+默认使用 `configs/train.yaml`，训练结果默认带上机器 IP 与 Git 短哈希后缀（脏工作区追加 `-dirty`），写入 `runs/P1_<作业号>_<IP>_<gitsha>/`，并在运行目录生成 `run_meta.json` 记录完整提交号、节点和启动时间。日志位于训练输出目录下的 `slurm/<作业号>/slurm.out` 和 `slurm.err`。`runs/slurm/` 用于接收 Slurm 启动阶段的临时日志，作业开始后会将它们移入对应目录。
 
 用 `--config` 提交自定义模型组。续训时传入原 YAML 和原输出目录，并加上 `--resume`。每次提交按作业号分别保存日志。
 
@@ -39,14 +41,30 @@ sbatch scripts/train_prediction.sbatch P1 --config p1_example.yaml --output runs
 sbatch scripts/train_prediction.sbatch P1 --config p1_example.yaml --output runs/p1_example --resume
 ```
 
-也可以在一个 Slurm 作业内跑多个 P 模块，每个模块各占一张 GPU。以下示例分别申请四张和两张 GPU。
+也可以在一个 Slurm 作业内跑多个 P 模块（可通过 `CONFIG` 指定 `train_stride4.yaml` / `train_stride2.yaml`），每个模块各占一张 GPU：
 
 ```bash
-sbatch scripts/train_predictions.sbatch P0_1 P0_2 P1 P2
+sbatch --export=ALL,CONFIG=configs/train_stride4.yaml scripts/train_predictions.sbatch P0_s4 S4_L4 S4_L8 S4_L16
 sbatch --gres=gpu:hgx:2 --cpus-per-task=16 --mem=512G scripts/train_predictions.sbatch P3 P4
 ```
 
-各组结果位于 `runs/moe_train_<作业号>/<P 模块>/`。作业日志和各组标准输出、错误日志都在 `runs/moe_train_<作业号>/slurm/<作业号>/`。
+各组结果位于 `runs/moe_train_<作业号>_<IP>_<gitsha>/<P 模块>/`。作业日志和各组标准输出、错误日志都在该目录下的 `slurm/<作业号>/`。
+
+## 单机多卡与双机同步
+
+在无 Slurm 的多卡节点（如 `192.168.81.13`）上，用 `scripts/train_predictions_local.sh` 按指定 GPU 并发启动多组预测（加 `--bg` 后台运行），结果写入 `runs/moe_train_<时间>_<IP>_<gitsha>/`：
+
+```bash
+bash scripts/train_predictions_local.sh --bg --gpus 0,1,2,3 --config configs/train_stride4.yaml P0_s4 S4_L4 S4_L8 S4_L16
+```
+
+在 `192.168.77.1` 与 `192.168.81.13` 任意一端运行 `scripts/sync_runs.sh`，通过增量 `rsync`（无 `--delete`）全量双向合并两边 `runs/` 结果：
+
+```bash
+bash scripts/sync_runs.sh --dry-run   # 预览待传输文件
+bash scripts/sync_runs.sh             # 默认全量双向同步（pull + push）
+bash scripts/sync_runs.sh --no-pt     # 仅同步指标、配置与日志，跳过 .pt 权重
+```
 
 ## 训练入口
 
