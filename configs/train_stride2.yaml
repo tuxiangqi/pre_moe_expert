@@ -41,16 +41,37 @@ _p0_models: &p0_models
   p0_preln_depth_gru:
     path: moe_prediction.models.p0_progressive:p0_preln_depth_gru
     loss: *base_loss
+  p0_prog_4_7_10_gru:
+    path: moe_prediction.models.p0_progressive:p0_prog_4_7_10_gru
+    loss: *base_loss
+  p0_preln_w384_gru2:
+    path: moe_prediction.models.p0_progressive:p0_preln_w384_gru2
+    loss: *base_loss
   p0_preln_gru_attn:
     path: moe_prediction.models.p0_progressive:p0_preln_gru_attn
+    loss: *base_loss
+  p0_prog_gru:
+    path: moe_prediction.models.p0_progressive:p0_prog_gru
+    loss: *base_loss
+  hidden_mlp512:
+    path: moe_prediction.models.hidden_mlp512
     loss: *base_loss
 
 _mid_models: &mid_models
   staged_gru_hybrid:
     path: moe_prediction.models.p_gru:staged_gru_hybrid
     loss: *base_loss
+  staged_gru2_hybrid:
+    path: moe_prediction.models.p_gru:staged_gru2_hybrid
+    loss: *base_loss
+  staged_gru_w448:
+    path: moe_prediction.models.p_gru:staged_gru_w448
+    loss: *base_loss
   staged_gru_attn:
     path: moe_prediction.models.p_gru:staged_gru_attn
+    loss: *base_loss
+  staged_gru_attn_w448:
+    path: moe_prediction.models.p_gru:staged_gru_attn_w448
     loss: *base_loss
   preln_depth_gru:
     path: moe_prediction.models.p_gru:preln_depth_gru
