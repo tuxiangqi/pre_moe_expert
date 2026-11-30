@@ -11,7 +11,8 @@ class RouterHistoryPredictor(nn.Module):
     def __init__(self, model_config, prediction, model_path):
         super().__init__()
         self.project = nn.Linear(256, 32)
-        extended = replace(prediction, extra_input_width=8 * self.project.out_features)
+        num_layers = getattr(prediction, 'num_target_layers', 8)
+        extended = replace(prediction, extra_input_width=num_layers * self.project.out_features)
         self.backbone = build_model(model_config, extended, model_path)
 
     def forward(self, batch):

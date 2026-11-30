@@ -11,6 +11,8 @@ from moe_prediction.config import training_configs
 from moe_prediction.data import RoutingDataset, collate
 from moe_prediction.evaluator import evaluate_many
 from moe_prediction.models import build_model
+from moe_prediction.models.features import InputFeatures
+from moe_prediction.models.router_history import RouterHistoryPredictor
 from moe_prediction.predictions import Prediction, resolve_prediction
 
 
@@ -100,6 +102,32 @@ class CrossLayerPredictionTest(unittest.TestCase):
             first = next(iter(cfgs.values()))
             pred = resolve_prediction(first['prediction'])
             self.assertEqual(pred.num_target_layers, 4 if 'stride4' in cfg_name else 2)
+
+    def test_stride_configs_with_router_history_all_models(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            req = _make_dummy_request(Path(tmp))
+            for cfg_name, p0_key, mid_key, num_layers in (
+                ('train_stride4.yaml', 'P0_s4', 'S4_L4', 4),
+                ('train_stride2.yaml', 'P0_s2', 'S2_L4', 2),
+            ):
+                for key in (p0_key, mid_key):
+                    cfgs = training_configs(root / 'configs' / cfg_name, prediction=key)
+                    first = next(iter(cfgs.values()))
+                    pred = resolve_prediction(first['prediction'])
+                    ds = RoutingDataset([req], key, sequence_length=4, prediction=pred)
+                    loader = DataLoader(ds, batch_size=2, collate_fn=collate)
+                    features = InputFeatures(None, None, router_history=True)
+                    for name, cfg in cfgs.items():
+                        model = RouterHistoryPredictor(cfg['model'], pred, '')
+                        raw = next(iter(loader))
+                        if pred.token_embedding:
+                            raw = {**raw, 'hidden': torch.cat((raw['hidden'], raw['hidden']), dim=-1)}
+                        batch = features(raw)
+                        out = model(batch)
+                        self.assertEqual(out.shape, (raw['hidden'].shape[0], raw['hidden'].shape[1], num_layers, 256))
+                        out.sum().backward()
+                        self.assertGreater(model.project.weight.grad.abs().sum().item(), 0)
 
 
 if __name__ == '__main__':
