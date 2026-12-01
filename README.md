@@ -8,8 +8,8 @@
 | [training.yaml](configs/training.yaml) | 公共训练参数和学习率调度设置 |
 | [losses.yaml](configs/losses.yaml) | 各个损失配方的类型、权重和参数 |
 | [train.yaml](configs/train.yaml) | 8 层预测入口，列出每个 P 的模型实验，并引用数据、训练和损失配置。预训练权重目录由 `model_path` 设置 |
-| [train_stride4.yaml](configs/train_stride4.yaml) | 全 40 层数据上的 4 层跨层预测配置（`P0_s4` 及 `S4_L4`–`S4_L36`） |
-| [train_stride2.yaml](configs/train_stride2.yaml) | 全 40 层数据上的 2 层跨层预测配置（`P0_s2` 及 `S2_L4`–`S2_L38`） |
+| [train_stride4.yaml](configs/train_stride4.yaml) | 全 40 层数据上的 4 层跨层预测配置（按序 `P0`–`P9`，对应目标层 `0–3` 至 `36–39`） |
+| [train_stride2.yaml](configs/train_stride2.yaml) | 全 40 层数据上的 2 层跨层预测配置（按序 `P0`–`P19`，对应目标层 `0–1` 至 `38–39`） |
 
 | 配置 | 模型输入（零起始层号） | 八个目标层 |
 |---|---|---|
@@ -44,8 +44,8 @@ sbatch scripts/train_prediction.sbatch P1 --config p1_example.yaml --output runs
 也可以在一个 Slurm 作业内跑多个 P 模块（可通过 `CONFIG` 指定 `train_stride4.yaml` / `train_stride2.yaml`），每个模块各占一张 GPU：
 
 ```bash
-sbatch --export=ALL,CONFIG=configs/train_stride4.yaml scripts/train_predictions.sbatch P0_s4 S4_L4 S4_L8 S4_L16
-sbatch --gres=gpu:hgx:2 --cpus-per-task=16 --mem=512G scripts/train_predictions.sbatch P3 P4
+sbatch --export=ALL,CONFIG=configs/train_stride4.yaml scripts/train_predictions.sbatch P0 P1 P2 P3
+sbatch --gres=gpu:hgx:2 --cpus-per-task=16 --mem=512G --export=ALL,CONFIG=configs/train_stride4.yaml scripts/train_predictions.sbatch P8 P9
 ```
 
 各组结果位于 `runs/moe_train_<作业号>_<IP>_<gitsha>/<P 模块>/`。作业日志和各组标准输出、错误日志都在该目录下的 `slurm/<作业号>/`。
@@ -55,7 +55,7 @@ sbatch --gres=gpu:hgx:2 --cpus-per-task=16 --mem=512G scripts/train_predictions.
 在无 Slurm 的多卡节点（如 `192.168.81.13`）上，用 `scripts/train_predictions_local.sh` 按指定 GPU 并发启动多组预测（加 `--bg` 后台运行），结果写入 `runs/moe_train_<时间>_<IP>_<gitsha>/`：
 
 ```bash
-bash scripts/train_predictions_local.sh --bg --gpus 0,1,2,3 --config configs/train_stride4.yaml P0_s4 S4_L4 S4_L8 S4_L16
+bash scripts/train_predictions_local.sh --bg --gpus 0,1,2,3 --config configs/train_stride4.yaml P0 P1 P2 P3
 ```
 
 在 `192.168.77.1` 与 `192.168.81.13` 任意一端运行 `scripts/sync_runs.sh`，通过增量 `rsync`（无 `--delete`）全量双向合并两边 `runs/` 结果：

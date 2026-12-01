@@ -41,6 +41,7 @@ class Request:
     end: int
     captures: list[int]
     slot: int | None
+    aux_slot: int | None = None
 
 
 class RoutingDataset(Dataset):
@@ -57,6 +58,8 @@ class RoutingDataset(Dataset):
             raise ValueError('Invalid module or scheme')
         self.routing_history = prediction is None and target_start == 0
         self.previous_hidden = prediction is not None and prediction.previous_token
+        self.aux_prev_hidden_layer = prediction.aux_prev_hidden_layer if prediction is not None else None
+        self.curr_router_layers = list(prediction.curr_router_layers) if prediction is not None else []
         self.read_tokens = self.routing_history or (prediction is not None and prediction.token_embedding)
         self.return_teacher_logits = return_teacher_logits
         hidden_layer = None
@@ -79,7 +82,12 @@ class RoutingDataset(Dataset):
                 raise ValueError(f'Unexpected layer metadata: {path}')
             if hidden_layer is not None and hidden_layer not in captures:
                 raise ValueError(f'{module} requires hidden layer {hidden_layer}, but {path} captured {captures}')
+            if self.aux_prev_hidden_layer is not None and self.aux_prev_hidden_layer not in captures:
+                raise ValueError(
+                    f'{module} requires aux_prev_hidden_layer {self.aux_prev_hidden_layer}, but {path} captured {captures}'
+                )
             slot = captures.index(hidden_layer) if hidden_layer is not None else None
+            aux_slot = captures.index(self.aux_prev_hidden_layer) if self.aux_prev_hidden_layer is not None else None
             prompt = meta['prompt_len']
             tokens = prompt + meta['generated_len']
             sizes = {'expert_ids.bin': 40 * 8 * 4}
@@ -101,7 +109,7 @@ class RoutingDataset(Dataset):
                     end = min(end, start + max_tokens_per_request)
                 if end > start:
                     count += (end - start + sequence_length - 1) // sequence_length
-                    self.requests.append(Request(path, tokens, start, end, captures, slot))
+                    self.requests.append(Request(path, tokens, start, end, captures, slot, aux_slot))
                     self.ends.append(count)
 
     def __len__(self):
@@ -153,6 +161,10 @@ class RoutingDataset(Dataset):
             'phase': torch.from_numpy(np.array(arrays['phase'][start:stop], dtype=np.int64)),
             'mask': torch.ones(stop - start, dtype=torch.bool),
         }
+        if self.curr_router_layers:
+            batch['curr_router_ids'] = torch.from_numpy(
+                np.array(arrays['ids'][start:stop, self.curr_router_layers], dtype=np.int64)
+            )
         if self.read_tokens:
             batch['token_ids'] = torch.from_numpy(np.array(arrays['tokens'][start:stop], dtype=np.int64))
         if self.return_teacher_logits:
@@ -162,9 +174,15 @@ class RoutingDataset(Dataset):
             scores = compact if compact is not None else arrays['scores'][:, 39]
             batch['previous_logits'] = torch.from_numpy(self._previous(scores, start, stop))
         else:
-            hidden = compact if compact is not None else arrays['hidden'][:, self.requests[index].slot]
+            req = self.requests[index]
+            hidden = compact if (compact is not None and req.aux_slot is None) else arrays['hidden'][:, req.slot]
             bits = self._previous(hidden, start, stop) if self.previous_hidden else np.array(hidden[start:stop])
-            batch['hidden'] = torch.from_numpy(bits).view(torch.bfloat16).float()
+            main_hidden = torch.from_numpy(bits).view(torch.bfloat16).float()
+            if req.aux_slot is not None:
+                aux_bits = self._previous(arrays['hidden'][:, req.aux_slot], start, stop)
+                aux_hidden = torch.from_numpy(aux_bits).view(torch.bfloat16).float()
+                main_hidden = torch.cat((main_hidden, aux_hidden), dim=-1)
+            batch['hidden'] = main_hidden
         return batch
 
     def _location(self, index):

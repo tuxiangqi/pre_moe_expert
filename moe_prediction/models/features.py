@@ -15,6 +15,12 @@ class InputFeatures(nn.Module):
         if self.embedding is not None:
             embedding = self.embedding(batch['token_ids']).float()
             batch = {**batch, 'hidden': torch.cat((batch['hidden'], embedding), dim=-1)}
+        if 'curr_router_ids' in batch:
+            c_ids, mask = batch['curr_router_ids'], batch['mask']
+            curr_router = batch['hidden'].new_zeros((*c_ids.shape[:-1], 256))
+            curr_router.scatter_(-1, c_ids, 1.0)
+            curr_router.masked_fill_(~mask[..., None, None], 0)
+            batch = {**batch, 'curr_router': curr_router}
         if self.router_history:
             ids, mask = batch['target_ids'], batch['mask']
             history = batch['hidden'].new_zeros((*ids.shape[:-1], 256))

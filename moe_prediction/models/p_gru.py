@@ -1,4 +1,4 @@
-"""Causal GRU + Causal Self-Attention + Dual-Norm Gated Fusion predictors for P1-P4."""
+"""Causal GRU + Causal Self-Attention + Multi-Stream Dual-Norm Gated Fusion predictors."""
 from functools import partial
 
 import torch
@@ -6,33 +6,75 @@ from torch import nn
 from torch.nn import functional as F
 
 from .p0_progressive import CausalSelfAttentionResidual
+from .router_residual import FrozenRouterPrior
 from .staged_feedback import RouterFeedback, STAGE1_LAYERS, residual_transform
 
 
 class DualNormGatedEncoder(nn.Module):
-    """Normalize current hidden and router history separately, then fuse via gated interaction."""
+    """Normalize current hidden, optional auxiliary hidden streams (e.g. prev L39), and router features separately, then fuse."""
 
     def __init__(self, hidden_width, extra_width, width):
         super().__init__()
+        if hidden_width < 2048 or hidden_width % 2048 != 0:
+            raise ValueError(f'hidden_width ({hidden_width}) must be a positive multiple of 2048')
         self.hidden_width = hidden_width
         self.extra_width = extra_width
-        self.hidden_norm = nn.LayerNorm(hidden_width)
-        self.hidden_proj = nn.Linear(hidden_width, width)
-        if extra_width > 0:
-            self.extra_norm = nn.LayerNorm(extra_width)
-            self.extra_proj = nn.Linear(extra_width, width)
-            self.fusion = nn.Sequential(nn.Linear(3 * width, width), nn.GELU())
+        self.stream_width = 2048
+        self.num_streams = hidden_width // 2048
+
+        if self.num_streams == 1:
+            self.hidden_norm = nn.LayerNorm(hidden_width)
+            self.hidden_proj = nn.Linear(hidden_width, width)
+            self.aux_norms = None
+            self.aux_projs = None
+            if extra_width > 0:
+                self.extra_norm = nn.LayerNorm(extra_width)
+                self.extra_proj = nn.Linear(extra_width, width)
+                self.fusion = nn.Sequential(nn.Linear(3 * width, width), nn.GELU())
+            else:
+                self.extra_norm = None
+                self.extra_proj = None
+                self.fusion = None
         else:
-            self.extra_norm = None
-            self.extra_proj = None
-            self.fusion = None
+            self.hidden_norm = nn.LayerNorm(self.stream_width)
+            self.hidden_proj = nn.Linear(self.stream_width, width)
+            self.aux_norms = nn.ModuleList(nn.LayerNorm(self.stream_width) for _ in range(self.num_streams - 1))
+            self.aux_projs = nn.ModuleList(nn.Linear(self.stream_width, width) for _ in range(self.num_streams - 1))
+            if extra_width > 0:
+                self.extra_norm = nn.LayerNorm(extra_width)
+                self.extra_proj = nn.Linear(extra_width, width)
+                in_features = (1 + 2 * (self.num_streams - 1) + 2) * width
+            else:
+                self.extra_norm = None
+                self.extra_proj = None
+                in_features = (1 + 2 * (self.num_streams - 1)) * width
+            self.fusion = nn.Sequential(
+                nn.Linear(in_features, width),
+                nn.LayerNorm(width),
+                nn.GELU(),
+            )
 
     def forward(self, hidden):
-        h = self.hidden_proj(self.hidden_norm(hidden[..., :self.hidden_width]))
+        if self.num_streams == 1:
+            h = self.hidden_proj(self.hidden_norm(hidden[..., :self.hidden_width]))
+            if self.extra_proj is not None:
+                e = self.extra_proj(self.extra_norm(hidden[..., self.hidden_width:]))
+                return self.fusion(torch.cat((h, e, h * e), dim=-1))
+            return F.gelu(h)
+
+        h0 = self.hidden_proj(self.hidden_norm(hidden[..., :self.stream_width]))
+        parts = [h0]
+        interactions = []
+        for idx, (norm, proj) in enumerate(zip(self.aux_norms, self.aux_projs), start=1):
+            chunk = hidden[..., idx * self.stream_width:(idx + 1) * self.stream_width]
+            hi = proj(norm(chunk))
+            parts.append(hi)
+            interactions.append(h0 * hi)
+        parts.extend(interactions)
         if self.extra_proj is not None:
             e = self.extra_proj(self.extra_norm(hidden[..., self.hidden_width:]))
-            return self.fusion(torch.cat((h, e, h * e), dim=-1))
-        return F.gelu(h)
+            parts.extend((e, h0 * e))
+        return self.fusion(torch.cat(parts, dim=-1))
 
 
 class CausalGRUResidual(nn.Module):
@@ -77,17 +119,19 @@ class PreLNResBlock(nn.Module):
 
 
 class StagedGRUHybrid(nn.Module):
-    """Dual-norm gated fusion + causal GRU (+ optional causal attention) + two-stage hybrid feedback for P1-P4."""
+    """Multi-stream gated fusion + causal GRU (+ causal attention) + two-stage hybrid feedback (+ optional router prior)."""
 
     def __init__(
         self,
         prediction,
+        model_path=None,
         *,
         width=304,
         backbone_blocks=2,
         gru_layers=1,
         use_attn=False,
         attn_heads=8,
+        use_router_prior=False,
         dropout=0.1,
     ):
         super().__init__()
@@ -115,6 +159,11 @@ class StagedGRUHybrid(nn.Module):
         self.g_h = nn.Parameter(torch.tensor(-3.0))
         self.router_feedback = RouterFeedback(stage1_layers, width)
         self.g_r = nn.Parameter(torch.tensor(-3.0))
+        self.router_prior = (
+            FrozenRouterPrior(model_path, prediction.target_start, num_layers)
+            if use_router_prior
+            else None
+        )
 
     def forward(self, batch):
         hidden = batch['hidden']
@@ -128,7 +177,10 @@ class StagedGRUHybrid(nn.Module):
         z2 = flat + self.g_h.sigmoid() * self.hidden_feedback(flat)
         z2 = z2 + self.g_r.sigmoid() * self.router_feedback(stage1)
         stage2 = self.head2(z2).reshape(-1, self.num_layers - self.stage1_layers, 256)
-        return torch.cat((stage1, stage2), dim=1).reshape(*hidden.shape[:-1], self.num_layers, 256)
+        out = torch.cat((stage1, stage2), dim=1).reshape(*hidden.shape[:-1], self.num_layers, 256)
+        if self.router_prior is not None:
+            out = out + self.router_prior(hidden[..., :2048])
+        return out
 
 
 class PreLNDepthGRU(nn.Module):
@@ -162,15 +214,18 @@ def build_staged_gru(
     gru_layers=1,
     use_attn=False,
     attn_heads=8,
+    use_router_prior=False,
     dropout=0.1,
 ):
     return StagedGRUHybrid(
         prediction,
+        model_path,
         width=width,
         backbone_blocks=backbone_blocks,
         gru_layers=gru_layers,
         use_attn=use_attn,
         attn_heads=attn_heads,
+        use_router_prior=use_router_prior,
         dropout=dropout,
     )
 
@@ -190,4 +245,14 @@ staged_gru2_hybrid = partial(build_staged_gru, width=304, backbone_blocks=2, gru
 staged_gru_w448 = partial(build_staged_gru, width=448, backbone_blocks=2, gru_layers=1)
 staged_gru_attn = partial(build_staged_gru, width=304, backbone_blocks=2, gru_layers=1, use_attn=True, attn_heads=8)
 staged_gru_attn_w448 = partial(build_staged_gru, width=448, backbone_blocks=2, gru_layers=1, use_attn=True, attn_heads=8)
+staged_gru2_attn_w640 = partial(build_staged_gru, width=640, backbone_blocks=3, gru_layers=2, use_attn=True, attn_heads=10)
+staged_gru2_attn_w640_prior = partial(
+    build_staged_gru,
+    width=640,
+    backbone_blocks=3,
+    gru_layers=2,
+    use_attn=True,
+    attn_heads=10,
+    use_router_prior=True,
+)
 preln_depth_gru = partial(build_preln_depth_gru, width=304, depth=6, gru_layers=1)

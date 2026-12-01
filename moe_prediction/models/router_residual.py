@@ -1,4 +1,4 @@
-"""Frozen original target-layer routers with a trainable logit residual."""
+"""Residual branch on top of the frozen original MoE router weights."""
 import json
 from pathlib import Path
 
@@ -17,6 +17,27 @@ def load_routers(model_path, target_start, num_layers=8):
         with safe_open(root / index[key], framework='pt', device='cpu') as shard:
             weights.append(shard.get_tensor(key).float())
     return torch.stack(weights)
+
+
+class FrozenRouterPrior(nn.Module):
+    """Scaled first-order router logits from RMS-normalized hidden state and frozen gate weights."""
+
+    def __init__(self, model_path, target_start, num_layers):
+        super().__init__()
+        self.num_layers = num_layers
+        if model_path and (Path(model_path) / 'model.safetensors.index.json').is_file():
+            routers = load_routers(model_path, target_start, num_layers)
+        else:
+            routers = torch.zeros(num_layers, 256, 2048)
+        self.register_buffer('routers', routers)
+        self.scale = nn.Parameter(torch.full((num_layers, 1), 0.25))
+
+    def forward(self, ref_hidden):
+        x = ref_hidden.float()
+        rms = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        logits = F.linear(rms.to(self.routers.dtype), self.routers.flatten(0, 1))
+        logits = logits.reshape(*ref_hidden.shape[:-1], self.num_layers, 256)
+        return (logits * self.scale).to(ref_hidden.dtype)
 
 
 class RouterResidual(nn.Module):

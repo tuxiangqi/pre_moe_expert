@@ -5,6 +5,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .router_residual import FrozenRouterPrior
+
 
 class PreLNBlock(nn.Module):
     def __init__(self, width, dropout=0.1):
@@ -73,11 +75,12 @@ def _resolve_exits(exits, num_layers):
 
 
 class P0ProgressiveResMLP(nn.Module):
-    """Dual-norm gated-fusion Pre-LN ResMLP with optional causal GRU/Attention and progressive layer exits."""
+    """Dual-norm gated-fusion Pre-LN ResMLP with optional causal GRU/Attention, router prior, and progressive layer exits."""
 
     def __init__(
         self,
         prediction,
+        model_path=None,
         *,
         width=256,
         depth=10,
@@ -87,6 +90,7 @@ class P0ProgressiveResMLP(nn.Module):
         gru_layers=1,
         use_attn=False,
         attn_heads=8,
+        use_router_prior=False,
     ):
         super().__init__()
         num_layers = getattr(prediction, 'num_target_layers', 8)
@@ -146,6 +150,11 @@ class P0ProgressiveResMLP(nn.Module):
             nn.Sequential(nn.LayerNorm(width), nn.Linear(width, count * 256))
             for _, count in self.exits
         )
+        self.router_prior = (
+            FrozenRouterPrior(model_path, prediction.target_start, num_layers)
+            if use_router_prior
+            else None
+        )
 
     def _encode(self, hidden):
         h_prev = hidden[..., :self.hidden_width]
@@ -195,7 +204,11 @@ class P0ProgressiveResMLP(nn.Module):
                     logits = self.heads[head_idx](z)
                     outputs[head_idx] = logits.reshape(*z.shape[:-1], count, 256)
 
-        return torch.cat(outputs, dim=-2)
+        out = torch.cat(outputs, dim=-2)
+        if self.router_prior is not None:
+            ref = hidden[..., self.hidden_width:2 * self.hidden_width] if self.token_embedding else hidden[..., :self.hidden_width]
+            out = out + self.router_prior(ref)
+        return out
 
 
 def build_p0(
@@ -210,9 +223,11 @@ def build_p0(
     gru_layers=1,
     use_attn=False,
     attn_heads=8,
+    use_router_prior=False,
 ):
     return P0ProgressiveResMLP(
         prediction,
+        model_path,
         width=width,
         depth=depth,
         exits=exits,
@@ -221,6 +236,7 @@ def build_p0(
         gru_layers=gru_layers,
         use_attn=use_attn,
         attn_heads=attn_heads,
+        use_router_prior=use_router_prior,
     )
 
 
@@ -232,3 +248,15 @@ p0_preln_depth_gru = partial(build_p0, width=256, depth=10, exits=((10, 8),), us
 p0_prog_4_7_10_gru = partial(build_p0, width=256, depth=10, exits=((4, 2), (7, 3), (10, 3)), use_gru=True, gru_layers=1)
 p0_preln_w384_gru2 = partial(build_p0, width=384, depth=10, exits=((10, 8),), use_gru=True, gru_layers=2)
 p0_preln_gru_attn = partial(build_p0, width=256, depth=10, exits=((10, 8),), use_gru=True, gru_layers=1, use_attn=True, attn_heads=8)
+p0_preln_gru2_attn_w512 = partial(build_p0, width=512, depth=10, exits=((10, 8),), use_gru=True, gru_layers=2, use_attn=True, attn_heads=8)
+p0_preln_gru2_attn_w640_prior = partial(
+    build_p0,
+    width=640,
+    depth=12,
+    exits=((12, 8),),
+    use_gru=True,
+    gru_layers=2,
+    use_attn=True,
+    attn_heads=10,
+    use_router_prior=True,
+)

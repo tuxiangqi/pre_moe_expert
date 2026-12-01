@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader
 from moe_prediction.config import training_configs
 from moe_prediction.data import RoutingDataset, collate
 from moe_prediction.evaluator import evaluate_many
+from moe_prediction.loss import compute_loss
 from moe_prediction.models import build_model
 from moe_prediction.models.features import InputFeatures
 from moe_prediction.models.router_history import RouterHistoryPredictor
@@ -31,6 +32,9 @@ def _make_dummy_request(root: Path, req_name: str = 'req_0', tokens: int = 12):
     )
     rng = np.random.default_rng(0)
     ids = rng.integers(0, 256, size=(tokens, 40, 8), dtype=np.int32)
+    for t in range(tokens):
+        for l in range(40):
+            ids[t, l] = np.arange(8, dtype=np.int32) + (t + l) % 200
     ids.tofile(req / 'expert_ids.bin')
     hidden = np.ones((tokens, 40, 2048), dtype=np.float32).astype(np.uint16)
     hidden.tofile(req / 'hidden_states.bin')
@@ -43,13 +47,35 @@ class CrossLayerPredictionTest(unittest.TestCase):
     def test_resolve_inline_prediction_and_dataset_slice(self):
         with tempfile.TemporaryDirectory() as tmp:
             req = _make_dummy_request(Path(tmp))
-            pred4 = resolve_prediction({'module': 'S4_L8', 'target_start': 8, 'num_target_layers': 4, 'hidden_layer': 4})
-            ds4 = RoutingDataset([req], 'S4_L8', sequence_length=4, prediction=pred4)
-            self.assertEqual(ds4[0]['target_ids'].shape, (4, 4, 8))
+            pred4 = resolve_prediction({
+                'module': 'P1',
+                'target_start': 4,
+                'num_target_layers': 4,
+                'hidden_layer': 0,
+                'aux_prev_hidden_layer': 39,
+                'curr_router_layers': [0],
+            })
+            ds4 = RoutingDataset([req], 'P1', sequence_length=4, prediction=pred4)
+            sample4 = ds4[0]
+            self.assertEqual(sample4['target_ids'].shape, (4, 4, 8))
+            self.assertEqual(sample4['hidden'].shape, (4, 4096))
+            self.assertEqual(sample4['curr_router_ids'].shape, (4, 1, 8))
+            # First token in request must have zeroed aux_prev_hidden_layer.
+            self.assertTrue((sample4['hidden'][0, 2048:] == 0).all())
 
-            pred2 = resolve_prediction({'module': 'S2_L38', 'target_start': 38, 'num_target_layers': 2, 'hidden_layer': 36})
-            ds2 = RoutingDataset([req], 'S2_L38', sequence_length=4, prediction=pred2)
+            pred2 = resolve_prediction({
+                'module': 'P19',
+                'target_start': 38,
+                'num_target_layers': 2,
+                'hidden_layer': 36,
+                'curr_router_layers': [33, 34, 35, 36],
+            })
+            ds2 = RoutingDataset([req], 'P19', sequence_length=4, prediction=pred2)
             self.assertEqual(ds2[0]['target_ids'].shape, (4, 2, 8))
+            self.assertEqual(ds2[0]['curr_router_ids'].shape, (4, 4, 8))
+
+        with self.assertRaises(ValueError):
+            resolve_prediction({'target_start': 8, 'num_target_layers': 4, 'hidden_layer': 4, 'curr_router_layers': [5]})
 
     def test_models_and_evaluator_support_2_and_4_layers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -70,12 +96,12 @@ class CrossLayerPredictionTest(unittest.TestCase):
                 loader = DataLoader(ds, batch_size=2, collate_fn=collate)
                 specs = [
                     'moe_prediction.models.p0_progressive:p0_preln_depth_gru',
-                    'moe_prediction.models.p0_progressive:p0_prog_4_7_10_gru',
+                    'moe_prediction.models.p0_progressive:p0_preln_gru2_attn_w512',
                 ]
                 if not emb:
                     specs.extend([
                         'moe_prediction.models.p_gru:staged_gru_hybrid',
-                        'moe_prediction.models.p_gru:preln_depth_gru',
+                        'moe_prediction.models.p_gru:staged_gru2_attn_w640_prior',
                     ])
                 models = {}
                 for spec in specs:
@@ -95,23 +121,29 @@ class CrossLayerPredictionTest(unittest.TestCase):
                         self.assertEqual(len(m['all']['per_layer_recall_at_8']), num_layers)
                         self.assertEqual(len(m['decode']['per_layer_recall_at_8']), num_layers)
 
-    def test_stride_configs_resolve(self):
+    def test_stride_configs_resolve_sequential_names(self):
         root = Path(__file__).resolve().parents[1]
-        for cfg_name, key in (('train_stride4.yaml', 'S4_L8'), ('train_stride2.yaml', 'S2_L8')):
-            cfgs = training_configs(root / 'configs' / cfg_name, prediction=key)
-            first = next(iter(cfgs.values()))
-            pred = resolve_prediction(first['prediction'])
-            self.assertEqual(pred.num_target_layers, 4 if 'stride4' in cfg_name else 2)
+        for cfg_name, count, num_layers in (
+            ('train_stride4.yaml', 10, 4),
+            ('train_stride2.yaml', 20, 2),
+        ):
+            for idx in range(count):
+                key = f'P{idx}'
+                cfgs = training_configs(root / 'configs' / cfg_name, prediction=key)
+                first = next(iter(cfgs.values()))
+                pred = resolve_prediction(first['prediction'])
+                self.assertEqual(pred.target_start, idx * num_layers)
+                self.assertEqual(pred.num_target_layers, num_layers)
 
     def test_stride_configs_with_router_history_all_models(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
             req = _make_dummy_request(Path(tmp))
-            for cfg_name, p0_key, mid_key, num_layers in (
-                ('train_stride4.yaml', 'P0_s4', 'S4_L4', 4),
-                ('train_stride2.yaml', 'P0_s2', 'S2_L4', 2),
+            for cfg_name, keys, num_layers in (
+                ('train_stride4.yaml', ('P0', 'P1', 'P2', 'P4'), 4),
+                ('train_stride2.yaml', ('P0', 'P1', 'P5'), 2),
             ):
-                for key in (p0_key, mid_key):
+                for key in keys:
                     cfgs = training_configs(root / 'configs' / cfg_name, prediction=key)
                     first = next(iter(cfgs.values()))
                     pred = resolve_prediction(first['prediction'])
@@ -122,12 +154,15 @@ class CrossLayerPredictionTest(unittest.TestCase):
                         model = RouterHistoryPredictor(cfg['model'], pred, '')
                         raw = next(iter(loader))
                         if pred.token_embedding:
-                            raw = {**raw, 'hidden': torch.cat((raw['hidden'], raw['hidden']), dim=-1)}
+                            raw = {**raw, 'hidden': torch.cat((raw['hidden'], raw['hidden'][..., :2048]), dim=-1)}
                         batch = features(raw)
                         out = model(batch)
                         self.assertEqual(out.shape, (raw['hidden'].shape[0], raw['hidden'].shape[1], num_layers, 256))
-                        out.sum().backward()
+                        loss = compute_loss(out, batch, cfg['loss'])
+                        loss.backward()
                         self.assertGreater(model.project.weight.grad.abs().sum().item(), 0)
+                        if model.curr_project is not None:
+                            self.assertGreater(model.curr_project.weight.grad.abs().sum().item(), 0)
 
 
 if __name__ == '__main__':
