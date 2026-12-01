@@ -48,66 +48,79 @@ _boundary_loss: &boundary_loss
       weight: 0.15
       margin: 0.1
 
+# All models strictly <= 6.6M parameters (including frozen router prior buffers).
 _p0_models: &p0_models
-  p0_preln_w384_gru2:
-    path: moe_prediction.models.p0_progressive:p0_preln_w384_gru2
+  p0_gru_attn_w384:
+    path: moe_prediction.models.p0_progressive:p0_gru_attn_w384
     loss: *base_loss
-  p0_preln_gru2_attn_w512:
-    path: moe_prediction.models.p0_progressive:p0_preln_gru2_attn_w512
+  p0_gru2_attn_w384_d5:
+    path: moe_prediction.models.p0_progressive:p0_gru2_attn_w384_d5
     loss: *base_loss
-  p0_preln_gru2_attn_w640_prior:
-    path: moe_prediction.models.p0_progressive:p0_preln_gru2_attn_w640_prior
+  p0_gru2_attn_w312_prior:
+    path: moe_prediction.models.p0_progressive:p0_gru2_attn_w312_prior
+    loss: *boundary_loss
+
+_p1_models: &p1_models
+  staged_gru_attn_w384:
+    path: moe_prediction.models.p_gru:staged_gru_attn_w384
+    loss: *base_loss
+  staged_gru2_attn_w360:
+    path: moe_prediction.models.p_gru:staged_gru2_attn_w360
+    loss: *base_loss
+  staged_gru_attn_w312_prior:
+    path: moe_prediction.models.p_gru:staged_gru_attn_w312_prior
     loss: *boundary_loss
 
 _mid_models: &mid_models
-  staged_gru_attn_w448:
-    path: moe_prediction.models.p_gru:staged_gru_attn_w448
+  staged_gru_attn_w440:
+    path: moe_prediction.models.p_gru:staged_gru_attn_w440
     loss: *base_loss
-  staged_gru2_attn_w640:
-    path: moe_prediction.models.p_gru:staged_gru2_attn_w640
+  staged_gru2_attn_w400:
+    path: moe_prediction.models.p_gru:staged_gru2_attn_w400
     loss: *base_loss
-  staged_gru2_attn_w640_prior:
-    path: moe_prediction.models.p_gru:staged_gru2_attn_w640_prior
+  staged_gru2_attn_w320_prior:
+    path: moe_prediction.models.p_gru:staged_gru2_attn_w320_prior
     loss: *boundary_loss
 
+# 4-layer prediction with 2-layer lookahead (hidden_layer = target_start - 2 for P1..P9).
 predictions:
   P0:
     prediction: {target_start: 0, num_target_layers: 4, hidden_layer: 39, previous_token: true, token_embedding: true}
     training: *stride4_training
     models: *p0_models
   P1:
-    prediction: {target_start: 4, num_target_layers: 4, hidden_layer: 0, aux_prev_hidden_layer: 39, curr_router_layers: [0]}
+    prediction: {target_start: 4, num_target_layers: 4, hidden_layer: 2, aux_prev_hidden_layer: 39, curr_router_layers: [0, 1, 2]}
     training: *stride4_training
-    models: *mid_models
+    models: *p1_models
   P2:
-    prediction: {target_start: 8, num_target_layers: 4, hidden_layer: 4, aux_prev_hidden_layer: 39, curr_router_layers: [1, 2, 3, 4]}
+    prediction: {target_start: 8, num_target_layers: 4, hidden_layer: 6, curr_router_layers: [3, 4, 5, 6]}
     training: *stride4_training
     models: *mid_models
   P3:
-    prediction: {target_start: 12, num_target_layers: 4, hidden_layer: 8, curr_router_layers: [5, 6, 7, 8]}
+    prediction: {target_start: 12, num_target_layers: 4, hidden_layer: 10, curr_router_layers: [7, 8, 9, 10]}
     training: *stride4_training
     models: *mid_models
   P4:
-    prediction: {target_start: 16, num_target_layers: 4, hidden_layer: 12, curr_router_layers: [9, 10, 11, 12]}
+    prediction: {target_start: 16, num_target_layers: 4, hidden_layer: 14, curr_router_layers: [11, 12, 13, 14]}
     training: *stride4_training
     models: *mid_models
   P5:
-    prediction: {target_start: 20, num_target_layers: 4, hidden_layer: 16, curr_router_layers: [13, 14, 15, 16]}
+    prediction: {target_start: 20, num_target_layers: 4, hidden_layer: 18, curr_router_layers: [15, 16, 17, 18]}
     training: *stride4_training
     models: *mid_models
   P6:
-    prediction: {target_start: 24, num_target_layers: 4, hidden_layer: 20, curr_router_layers: [17, 18, 19, 20]}
+    prediction: {target_start: 24, num_target_layers: 4, hidden_layer: 22, curr_router_layers: [19, 20, 21, 22]}
     training: *stride4_training
     models: *mid_models
   P7:
-    prediction: {target_start: 28, num_target_layers: 4, hidden_layer: 24, curr_router_layers: [21, 22, 23, 24]}
+    prediction: {target_start: 28, num_target_layers: 4, hidden_layer: 26, curr_router_layers: [23, 24, 25, 26]}
     training: *stride4_training
     models: *mid_models
   P8:
-    prediction: {target_start: 32, num_target_layers: 4, hidden_layer: 28, curr_router_layers: [25, 26, 27, 28]}
+    prediction: {target_start: 32, num_target_layers: 4, hidden_layer: 30, curr_router_layers: [27, 28, 29, 30]}
     training: *stride4_training
     models: *mid_models
   P9:
-    prediction: {target_start: 36, num_target_layers: 4, hidden_layer: 32, curr_router_layers: [29, 30, 31, 32]}
+    prediction: {target_start: 36, num_target_layers: 4, hidden_layer: 34, curr_router_layers: [31, 32, 33, 34]}
     training: *stride4_training
     models: *mid_models

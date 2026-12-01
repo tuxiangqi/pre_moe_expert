@@ -248,6 +248,20 @@ p0_preln_depth_gru = partial(build_p0, width=256, depth=10, exits=((10, 8),), us
 p0_prog_4_7_10_gru = partial(build_p0, width=256, depth=10, exits=((4, 2), (7, 3), (10, 3)), use_gru=True, gru_layers=1)
 p0_preln_w384_gru2 = partial(build_p0, width=384, depth=10, exits=((10, 8),), use_gru=True, gru_layers=2)
 p0_preln_gru_attn = partial(build_p0, width=256, depth=10, exits=((10, 8),), use_gru=True, gru_layers=1, use_attn=True, attn_heads=8)
+# Strictly <= 6.6M parameter P0 variants (even including frozen router prior buffers).
+p0_gru_attn_w384 = partial(build_p0, width=384, depth=8, exits=((8, 8),), use_gru=True, gru_layers=1, use_attn=True, attn_heads=8)
+p0_gru2_attn_w384_d5 = partial(build_p0, width=384, depth=5, exits=((5, 8),), use_gru=True, gru_layers=2, use_attn=True, attn_heads=8)
+p0_gru2_attn_w312_prior = partial(
+    build_p0,
+    width=312,
+    depth=5,
+    exits=((5, 8),),
+    use_gru=True,
+    gru_layers=2,
+    use_attn=True,
+    attn_heads=8,
+    use_router_prior=True,
+)
 p0_preln_gru2_attn_w512 = partial(build_p0, width=512, depth=10, exits=((10, 8),), use_gru=True, gru_layers=2, use_attn=True, attn_heads=8)
 p0_preln_gru2_attn_w640_prior = partial(
     build_p0,

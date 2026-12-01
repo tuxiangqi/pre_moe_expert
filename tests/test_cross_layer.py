@@ -158,6 +158,13 @@ class CrossLayerPredictionTest(unittest.TestCase):
                         batch = features(raw)
                         out = model(batch)
                         self.assertEqual(out.shape, (raw['hidden'].shape[0], raw['hidden'].shape[1], num_layers, 256))
+                        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+                        buffers = sum(b.numel() for b in model.buffers())
+                        self.assertLessEqual(
+                            trainable + buffers,
+                            6_600_000,
+                            f'{cfg_name}:{key}:{name} exceeded 6.6M cap ({trainable + buffers:,})',
+                        )
                         loss = compute_loss(out, batch, cfg['loss'])
                         loss.backward()
                         self.assertGreater(model.project.weight.grad.abs().sum().item(), 0)

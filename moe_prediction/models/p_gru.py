@@ -245,6 +245,29 @@ staged_gru2_hybrid = partial(build_staged_gru, width=304, backbone_blocks=2, gru
 staged_gru_w448 = partial(build_staged_gru, width=448, backbone_blocks=2, gru_layers=1)
 staged_gru_attn = partial(build_staged_gru, width=304, backbone_blocks=2, gru_layers=1, use_attn=True, attn_heads=8)
 staged_gru_attn_w448 = partial(build_staged_gru, width=448, backbone_blocks=2, gru_layers=1, use_attn=True, attn_heads=8)
+# Strictly <= 6.6M parameter variants for dual-stream (P1) and single-stream (P2..P9), including router prior buffers.
+staged_gru_attn_w384 = partial(build_staged_gru, width=384, backbone_blocks=2, gru_layers=1, use_attn=True, attn_heads=8)
+staged_gru2_attn_w360 = partial(build_staged_gru, width=360, backbone_blocks=2, gru_layers=2, use_attn=True, attn_heads=8)
+staged_gru_attn_w312_prior = partial(
+    build_staged_gru,
+    width=312,
+    backbone_blocks=2,
+    gru_layers=1,
+    use_attn=True,
+    attn_heads=8,
+    use_router_prior=True,
+)
+staged_gru_attn_w440 = partial(build_staged_gru, width=440, backbone_blocks=2, gru_layers=1, use_attn=True, attn_heads=8)
+staged_gru2_attn_w400 = partial(build_staged_gru, width=400, backbone_blocks=2, gru_layers=2, use_attn=True, attn_heads=8)
+staged_gru2_attn_w320_prior = partial(
+    build_staged_gru,
+    width=320,
+    backbone_blocks=2,
+    gru_layers=2,
+    use_attn=True,
+    attn_heads=8,
+    use_router_prior=True,
+)
 staged_gru2_attn_w640 = partial(build_staged_gru, width=640, backbone_blocks=3, gru_layers=2, use_attn=True, attn_heads=10)
 staged_gru2_attn_w640_prior = partial(
     build_staged_gru,
