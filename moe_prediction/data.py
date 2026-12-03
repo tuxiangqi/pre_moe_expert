@@ -42,6 +42,7 @@ class Request:
     captures: list[int]
     slot: int | None
     aux_slot: int | None = None
+    has_topk_weights: bool = False
 
 
 class RoutingDataset(Dataset):
@@ -60,6 +61,7 @@ class RoutingDataset(Dataset):
         self.previous_hidden = prediction is not None and prediction.previous_token
         self.aux_prev_hidden_layer = prediction.aux_prev_hidden_layer if prediction is not None else None
         self.curr_router_layers = list(prediction.curr_router_layers) if prediction is not None else []
+        self.weighted_router_features = bool(prediction is not None and prediction.weighted_router_features)
         self.read_tokens = self.routing_history or (prediction is not None and prediction.token_embedding)
         self.return_teacher_logits = return_teacher_logits
         hidden_layer = None
@@ -91,6 +93,9 @@ class RoutingDataset(Dataset):
             prompt = meta['prompt_len']
             tokens = prompt + meta['generated_len']
             sizes = {'expert_ids.bin': 40 * 8 * 4}
+            has_topk_weights = self.weighted_router_features and (path / 'router_weights_topk.bin').is_file()
+            if has_topk_weights:
+                sizes['router_weights_topk.bin'] = 40 * 8 * 4
             if slot is not None:
                 sizes['hidden_states.bin'] = len(captures) * 2048 * 2
             if self.routing_history or return_teacher_logits:
@@ -109,7 +114,7 @@ class RoutingDataset(Dataset):
                     end = min(end, start + max_tokens_per_request)
                 if end > start:
                     count += (end - start + sequence_length - 1) // sequence_length
-                    self.requests.append(Request(path, tokens, start, end, captures, slot, aux_slot))
+                    self.requests.append(Request(path, tokens, start, end, captures, slot, aux_slot, has_topk_weights))
                     self.ends.append(count)
 
     def __len__(self):
@@ -127,6 +132,9 @@ class RoutingDataset(Dataset):
         }
         if self.read_tokens:
             arrays['tokens'] = np.load(path / 'token_ids.npy', mmap_mode='r')
+        if request.has_topk_weights:
+            arrays['topk_weights'] = np.memmap(path / 'router_weights_topk.bin', dtype=np.float32, mode='r',
+                                               shape=(tokens, 40, 8))
         if self.routing_history or self.return_teacher_logits:
             arrays['scores'] = np.memmap(path / 'expert_scores.bin', dtype=np.float32, mode='r',
                                          shape=(tokens, 40, 256))
@@ -164,6 +172,14 @@ class RoutingDataset(Dataset):
         if self.curr_router_layers:
             batch['curr_router_ids'] = torch.from_numpy(
                 np.array(arrays['ids'][start:stop, self.curr_router_layers], dtype=np.int64)
+            )
+            if 'topk_weights' in arrays:
+                batch['curr_router_weights'] = torch.from_numpy(
+                    np.array(arrays['topk_weights'][start:stop, self.curr_router_layers], dtype=np.float32)
+                )
+        if 'topk_weights' in arrays:
+            batch['target_weights'] = torch.from_numpy(
+                np.array(arrays['topk_weights'][start:stop, self.target_layers], dtype=np.float32)
             )
         if self.read_tokens:
             batch['token_ids'] = torch.from_numpy(np.array(arrays['tokens'][start:stop], dtype=np.int64))

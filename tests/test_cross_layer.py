@@ -36,6 +36,8 @@ def _make_dummy_request(root: Path, req_name: str = 'req_0', tokens: int = 12):
         for l in range(40):
             ids[t, l] = np.arange(8, dtype=np.int32) + (t + l) % 200
     ids.tofile(req / 'expert_ids.bin')
+    weights = np.full((tokens, 40, 8), 0.125, dtype=np.float32)
+    weights.tofile(req / 'router_weights_topk.bin')
     hidden = np.ones((tokens, 40, 2048), dtype=np.float32).astype(np.uint16)
     hidden.tofile(req / 'hidden_states.bin')
     np.save(req / 'phase.npy', np.array([0] * 6 + [1] * (tokens - 6), dtype=np.int64))

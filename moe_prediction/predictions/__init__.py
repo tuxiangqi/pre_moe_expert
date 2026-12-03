@@ -12,6 +12,7 @@ class Prediction:
     num_target_layers: int = 8
     aux_prev_hidden_layer: int | None = None
     curr_router_layers: tuple[int, ...] = ()
+    weighted_router_features: bool = False
 
     @property
     def base_hidden_streams(self):
@@ -54,5 +55,6 @@ def resolve_prediction(spec):
             num_target_layers=int(spec.get('num_target_layers', 8)),
             aux_prev_hidden_layer=aux_prev_hidden_layer,
             curr_router_layers=curr_router_layers,
+            weighted_router_features=bool(spec.get('weighted_router_features', False)),
         )
     return load_prediction(spec['module'])

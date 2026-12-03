@@ -121,4 +121,9 @@ def compute_loss(logits, batch, config):
 
     mask = batch['mask']
     per_token = per_layer if per_layer.shape == mask.shape else per_layer.mean(dim=-1)
-    return (per_token * mask).sum() / mask.sum().clamp_min(1) * float(config.get('weight', 1.0))
+    decode_weight = float(config.get('decode_weight', 1.0))
+    if decode_weight != 1.0 and 'phase' in batch:
+        token_weights = torch.where(batch['phase'] == 1, decode_weight, 1.0).to(per_token.dtype) * mask
+    else:
+        token_weights = mask.to(per_token.dtype)
+    return (per_token * token_weights).sum() / token_weights.sum().clamp_min(1.0) * float(config.get('weight', 1.0))
