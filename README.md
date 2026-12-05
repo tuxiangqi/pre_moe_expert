@@ -66,6 +66,13 @@ bash scripts/sync_runs.sh             # 默认全量双向同步（pull + push�
 bash scripts/sync_runs.sh --no-pt     # 仅同步指标、配置与日志，跳过 .pt 权重
 ```
 
+评测已训练模型在不同预取预算（如 `Top-8 / Top-10 / Top-12 / Top-16` 覆盖真实 `Top-8`）下的个数覆盖率与路由权重加权覆盖率：
+
+```bash
+uv run python scripts/eval_topk_coverage.py runs/moe_train_115907_* --ks 8,10,12,16
+sbatch scripts/eval_topk_coverage.sbatch runs/moe_train_115907_* runs/moe_train_115908_* runs/moe_train_115909_*
+```
+
 ## 训练入口
 
 ```bash
