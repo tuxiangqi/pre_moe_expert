@@ -10,10 +10,11 @@ from . import build_model
 class RouterHistoryPredictor(nn.Module):
     def __init__(self, model_config, prediction, model_path):
         super().__init__()
-        self.project = nn.Linear(256, 32)
+        num_experts = getattr(prediction, 'num_experts', 256)
+        self.project = nn.Linear(num_experts, 32)
         num_layers = getattr(prediction, 'num_target_layers', 8)
         curr_layers = len(getattr(prediction, 'curr_router_layers', ()))
-        self.curr_project = nn.Linear(256, 32) if curr_layers > 0 else None
+        self.curr_project = nn.Linear(num_experts, 32) if curr_layers > 0 else None
         extra_width = (num_layers + curr_layers) * self.project.out_features
         extended = replace(prediction, extra_input_width=extra_width)
         self.backbone = build_model(model_config, extended, model_path)

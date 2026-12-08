@@ -55,7 +55,7 @@ class RoutingDataset(Dataset):
             prediction = load_prediction(module)
         target_start = prediction.target_start if prediction else int(str(module).upper().removeprefix('P')) * 8
         num_target_layers = prediction.num_target_layers if prediction else 8
-        if num_target_layers < 1 or target_start < 0 or target_start + num_target_layers > 40 or scheme not in ('A', 'B'):
+        if num_target_layers < 1 or target_start < 0 or scheme not in ('A', 'B'):
             raise ValueError('Invalid module or scheme')
         self.routing_history = prediction is None and target_start == 0
         self.previous_hidden = prediction is not None and prediction.previous_token
@@ -74,14 +74,40 @@ class RoutingDataset(Dataset):
         self.requests, self.ends = [], []
         self.cache_root = Path(cache_root) if cache_root else None
         self._active_index, self._arrays = None, None
+        self.num_layers = None
+        self.num_experts = None
+        self.top_k = None
+        self.hidden_size = None
+        self.hidden_dtype = 'bfloat16'
         count = 0
         for path in paths:
             path = Path(path)
             meta = json.loads((path / 'meta.json').read_text())
             layers = json.loads((path / 'layers.json').read_text())
             captures = layers.pop('capture_layers')
-            if layers != {'num_layers': 40, 'num_experts': 256, 'top_k': 8, 'hidden_size': 2048}:
+            hidden_dtype = layers.pop('hidden_dtype', 'bfloat16')
+            required_keys = {'num_layers', 'num_experts', 'top_k', 'hidden_size'}
+            if set(layers) != required_keys or hidden_dtype not in ('bfloat16', 'float16'):
                 raise ValueError(f'Unexpected layer metadata: {path}')
+            if self.num_layers is None:
+                self.num_layers = int(layers['num_layers'])
+                self.num_experts = int(layers['num_experts'])
+                self.top_k = int(layers['top_k'])
+                self.hidden_size = int(layers['hidden_size'])
+                self.hidden_dtype = hidden_dtype
+                if target_start + num_target_layers > self.num_layers:
+                    raise ValueError(
+                        f'Target layers [{target_start}, {target_start + num_target_layers}) '
+                        f'exceed num_layers={self.num_layers}'
+                    )
+            elif (
+                int(layers['num_layers']) != self.num_layers
+                or int(layers['num_experts']) != self.num_experts
+                or int(layers['top_k']) != self.top_k
+                or int(layers['hidden_size']) != self.hidden_size
+                or hidden_dtype != self.hidden_dtype
+            ):
+                raise ValueError(f'Inconsistent layer metadata across requests: {path}')
             if hidden_layer is not None and hidden_layer not in captures:
                 raise ValueError(f'{module} requires hidden layer {hidden_layer}, but {path} captured {captures}')
             if self.aux_prev_hidden_layer is not None and self.aux_prev_hidden_layer not in captures:
@@ -92,14 +118,14 @@ class RoutingDataset(Dataset):
             aux_slot = captures.index(self.aux_prev_hidden_layer) if self.aux_prev_hidden_layer is not None else None
             prompt = meta['prompt_len']
             tokens = prompt + meta['generated_len']
-            sizes = {'expert_ids.bin': 40 * 8 * 4}
+            sizes = {'expert_ids.bin': self.num_layers * self.top_k * 4}
             has_topk_weights = self.weighted_router_features and (path / 'router_weights_topk.bin').is_file()
             if has_topk_weights:
-                sizes['router_weights_topk.bin'] = 40 * 8 * 4
+                sizes['router_weights_topk.bin'] = self.num_layers * self.top_k * 4
             if slot is not None:
-                sizes['hidden_states.bin'] = len(captures) * 2048 * 2
+                sizes['hidden_states.bin'] = len(captures) * self.hidden_size * 2
             if self.routing_history or return_teacher_logits:
-                sizes['expert_scores.bin'] = 40 * 256 * 4
+                sizes['expert_scores.bin'] = self.num_layers * self.num_experts * 4
             for name, width in sizes.items():
                 if (path / name).stat().st_size != tokens * width:
                     raise ValueError(f'Invalid size: {path / name}')
@@ -127,26 +153,27 @@ class RoutingDataset(Dataset):
         request = self.requests[index]
         path, tokens = request.path, request.tokens
         arrays = {
-            'ids': np.memmap(path / 'expert_ids.bin', dtype=np.int32, mode='r', shape=(tokens, 40, 8)),
+            'ids': np.memmap(path / 'expert_ids.bin', dtype=np.int32, mode='r',
+                             shape=(tokens, self.num_layers, self.top_k)),
             'phase': np.load(path / 'phase.npy', mmap_mode='r'),
         }
         if self.read_tokens:
             arrays['tokens'] = np.load(path / 'token_ids.npy', mmap_mode='r')
         if request.has_topk_weights:
             arrays['topk_weights'] = np.memmap(path / 'router_weights_topk.bin', dtype=np.float32, mode='r',
-                                               shape=(tokens, 40, 8))
+                                               shape=(tokens, self.num_layers, self.top_k))
         if self.routing_history or self.return_teacher_logits:
             arrays['scores'] = np.memmap(path / 'expert_scores.bin', dtype=np.float32, mode='r',
-                                         shape=(tokens, 40, 256))
+                                         shape=(tokens, self.num_layers, self.num_experts))
         if request.slot is not None:
             arrays['hidden'] = np.memmap(path / 'hidden_states.bin', dtype=np.uint16, mode='r',
-                                         shape=(tokens, len(request.captures), 2048))
+                                         shape=(tokens, len(request.captures), self.hidden_size))
         if self.cache_root and (self.routing_history or request.captures == CAPTURE):
-            filename = 'scores_l39.npy' if self.routing_history else f'hidden_s{request.slot}.npy'
+            filename = f'scores_l{self.num_layers - 1}.npy' if self.routing_history else f'hidden_s{request.slot}.npy'
             cached = self.cache_root / path.parent.name / path.name / filename
             if cached.exists():
                 compact = np.load(cached, mmap_mode='r')
-                shape = (tokens, 256 if self.routing_history else 2048)
+                shape = (tokens, self.num_experts if self.routing_history else self.hidden_size)
                 dtype = np.float32 if self.routing_history else np.uint16
                 if compact.shape != shape or compact.dtype != dtype:
                     raise ValueError(f'Invalid compact cache: {cached}')
@@ -187,16 +214,17 @@ class RoutingDataset(Dataset):
             batch['teacher_logits'] = torch.from_numpy(np.array(arrays['scores'][start:stop, self.target_layers]))
         compact = arrays.get('compact')
         if self.routing_history:
-            scores = compact if compact is not None else arrays['scores'][:, 39]
+            scores = compact if compact is not None else arrays['scores'][:, self.num_layers - 1]
             batch['previous_logits'] = torch.from_numpy(self._previous(scores, start, stop))
         else:
             req = self.requests[index]
             hidden = compact if (compact is not None and req.aux_slot is None) else arrays['hidden'][:, req.slot]
             bits = self._previous(hidden, start, stop) if self.previous_hidden else np.array(hidden[start:stop])
-            main_hidden = torch.from_numpy(bits).view(torch.bfloat16).float()
+            torch_dtype = torch.float16 if self.hidden_dtype == 'float16' else torch.bfloat16
+            main_hidden = torch.from_numpy(bits).view(torch_dtype).float()
             if req.aux_slot is not None:
                 aux_bits = self._previous(arrays['hidden'][:, req.aux_slot], start, stop)
-                aux_hidden = torch.from_numpy(aux_bits).view(torch.bfloat16).float()
+                aux_hidden = torch.from_numpy(aux_bits).view(torch_dtype).float()
                 main_hidden = torch.cat((main_hidden, aux_hidden), dim=-1)
             batch['hidden'] = main_hidden
         return batch

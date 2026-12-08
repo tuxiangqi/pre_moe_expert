@@ -19,7 +19,7 @@ from .loss import compute_loss, requires_teacher
 from .models import build_model
 from .models.features import InputFeatures
 from .models.router_history import RouterHistoryPredictor
-from .predictions import resolve_prediction
+from .predictions import resolve_prediction, with_model_metadata
 from .run_info import write_run_meta
 
 
@@ -147,7 +147,65 @@ def build_member(cfg, directory, prediction, model_path, device):
     return Member(cfg, directory, model, optimizer, scheduler, EarlyStopping(training))
 
 
-def train_epoch(active, loader, sampler, progress, features, device, amp, checkpoint):
+DTYPE_MAP = {
+    'bfloat16': torch.bfloat16,
+    'bf16': torch.bfloat16,
+    'float16': torch.float16,
+    'fp16': torch.float16,
+    'float32': torch.float32,
+    'fp32': torch.float32,
+}
+
+
+def resolve_amp_dtype(training):
+    name = str(training.get('amp_dtype', 'bfloat16')).lower()
+    if name not in ('bfloat16', 'bf16', 'float16', 'fp16'):
+        raise ValueError(f'Unsupported amp_dtype: {name!r} (use bfloat16 or float16)')
+    return DTYPE_MAP[name]
+
+
+def weights_for_save(model, save_dtype):
+    state = model.state_dict()
+    if save_dtype is None:
+        return state
+    name = str(save_dtype).lower()
+    if name not in DTYPE_MAP:
+        raise ValueError(f'Unsupported save_best_dtype: {save_dtype!r}')
+    target_dtype = DTYPE_MAP[name]
+    return {
+        k: (v.detach().to('cpu', dtype=target_dtype) if v.is_floating_point() else v.detach().cpu())
+        for k, v in state.items()
+    }
+
+
+def model_size_summary(model):
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    buffer_params = sum(b.numel() for b in model.buffers())
+    all_params = total_params + buffer_params
+    return {
+        'trainable_params': trainable_params,
+        'buffer_params': buffer_params,
+        'total_params': all_params,
+        'fp32_mb': round(all_params * 4 / (1024 * 1024), 3),
+        'half_mb': round(all_params * 2 / (1024 * 1024), 3),
+    }
+
+
+def resolve_eval_ks(training, top_k):
+    raw_ks = training.get('eval_ks')
+    ks = [int(k) for k in raw_ks] if raw_ks is not None else [int(top_k)]
+    metric = str(training.get('selection_metric', f'recall_at_{top_k}'))
+    if '_at_' in metric:
+        try:
+            ks.append(int(metric.rsplit('_at_', 1)[1]))
+        except ValueError:
+            pass
+    return sorted(set(ks)), metric
+
+
+def train_epoch(active, loader, sampler, progress, features, device, amp, checkpoint,
+                amp_dtype=torch.bfloat16, scaler=None):
     training = next(iter(active.values())).config['training']
     sampler.epoch, sampler.start_index = progress.epoch, progress.samples
     totals = {name: torch.tensor((progress.totals or {}).get(name, 0.0), device=device, dtype=torch.float64)
@@ -159,6 +217,7 @@ def train_epoch(active, loader, sampler, progress, features, device, amp, checkp
     samples = progress.samples
     loader_wait = 0.0
     last_batch_end = started
+    use_scaler = scaler is not None and scaler.is_enabled()
 
     for batch in loader:
         loader_wait += time.monotonic() - last_batch_end
@@ -168,11 +227,18 @@ def train_epoch(active, loader, sampler, progress, features, device, amp, checkp
         batch = features(to_device(batch, device))
         for name, member in active.items():
             member.optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
                 loss = compute_loss(member.model(batch), batch, member.loss)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(member.model.parameters(), member.config['training']['gradient_clip'])
-            member.optimizer.step()
+            if use_scaler:
+                scaler.scale(loss).backward()
+                scaler.unscale_(member.optimizer)
+                torch.nn.utils.clip_grad_norm_(member.model.parameters(), member.config['training']['gradient_clip'])
+                scaler.step(member.optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(member.model.parameters(), member.config['training']['gradient_clip'])
+                member.optimizer.step()
             if member.schedule_by_step:
                 member.scheduler.step()
             totals[name] += loss.detach() * count
@@ -205,9 +271,9 @@ def record_epoch(member, record):
     temporary.replace(path)
 
 
-def evaluate_split(members, loader, device, amp, features):
+def evaluate_split(members, loader, device, amp, features, eval_ks=(8,), amp_dtype=torch.bfloat16):
     return evaluate_many({name: (member.model, member.loss) for name, member in members.items()},
-                         loader, device, amp, features)
+                         loader, device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
 
 
 def run_models(configs, output, resume=None):
@@ -217,17 +283,19 @@ def run_models(configs, output, resume=None):
         inputs = ('seed', 'device', 'data', 'prediction', 'model_path', 'router_history')
         if any(config.get(key) != cfg.get(key) for key in inputs):
             raise ValueError(f'{name}: grouped models must share the same input and data settings')
-        shared = ('batch_size', 'bf16', 'epochs', 'shuffle_block_size',
-                  'log_interval_seconds', 'checkpoint_interval_seconds')
+        shared = ('batch_size', 'bf16', 'amp_dtype', 'epochs', 'shuffle_block_size',
+                  'log_interval_seconds', 'checkpoint_interval_seconds', 'eval_ks', 'selection_metric')
         if any(config['training'].get(key) != training.get(key) for key in shared):
             raise ValueError(f'{name}: grouped models must share the same batching and epoch settings')
     module = cfg['prediction']['module']
     prediction = None if 'scheme' in cfg['prediction'] else resolve_prediction(cfg['prediction'])
     device_name = cfg['device']
     device = torch.device(('cuda' if torch.cuda.is_available() else 'cpu') if device_name == 'auto' else device_name)
-    amp = training['bf16']
-    if amp and device.type == 'cuda' and not torch.cuda.is_bf16_supported():
+    amp = bool(training['bf16'])
+    amp_dtype = resolve_amp_dtype(training)
+    if amp and device.type == 'cuda' and amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         raise RuntimeError('GPU does not support BF16')
+    scaler = torch.amp.GradScaler('cuda', enabled=(amp and amp_dtype == torch.float16 and device.type == 'cuda'))
 
     out = Path(output)
     last_path = out / 'last.pt'
@@ -236,11 +304,43 @@ def run_models(configs, output, resume=None):
     out.mkdir(parents=True, exist_ok=True)
     loaders, sampler, splits = build_loaders(cfg, prediction, device,
                                              any(requires_teacher(config['loss']) for config in configs.values()))
+    train_ds = loaders['train'].dataset
+    if prediction is not None:
+        prediction = with_model_metadata(
+            prediction,
+            hidden_size=train_ds.hidden_size,
+            num_experts=train_ds.num_experts,
+            top_k=train_ds.top_k,
+            num_model_layers=train_ds.num_layers,
+        )
+    eval_ks, selection_metric = resolve_eval_ks(training, train_ds.top_k)
+    save_best_dtype = training.get('save_best_dtype')
+    save_optimizer_in_best = bool(training.get('save_optimizer_in_best', False))
+    max_params = training.get('max_params')
+
     model_path = cfg.get('model_path', cfg['data'].get('model_path'))
     features = InputFeatures(prediction, model_path, router_history=cfg.get('router_history', False)).to(device)
     grouped = len(configs) > 1
     members = {name: build_member(config, out / name if grouped else out, prediction, model_path, device)
                for name, config in configs.items()}
+    summaries = {name: model_size_summary(member.model) for name, member in members.items()}
+    if max_params is not None:
+        oversized = {name: s['total_params'] for name, s in summaries.items() if s['total_params'] > int(max_params)}
+        if oversized:
+            raise ValueError(f'Models exceed max_params={int(max_params)}: {oversized}')
+    print(json.dumps({
+        'event': 'model_summary',
+        'dataset': {
+            'num_layers': train_ds.num_layers,
+            'num_experts': train_ds.num_experts,
+            'top_k': train_ds.top_k,
+            'hidden_size': train_ds.hidden_size,
+        },
+        'eval_ks': eval_ks,
+        'selection_metric': selection_metric,
+        'save_best_dtype': save_best_dtype or 'float32',
+        'models': summaries,
+    }), flush=True)
     progress = restore_progress(last_path if resume is True else resume, members, splits, device) if resume else Progress()
     for member in members.values():
         member.directory.mkdir(exist_ok=True)
@@ -256,11 +356,16 @@ def run_models(configs, output, resume=None):
         if not active:
             break
         epoch = progress.epoch + 1
-        train_loss = train_epoch(active, loaders['train'], sampler, progress, features, device, amp, checkpoint)
-        validation = evaluate_split(active, loaders['val'], device, amp, features)
-        test = evaluate_split(active, loaders['test'], device, amp, features)
+        train_loss = train_epoch(
+            active, loaders['train'], sampler, progress, features, device, amp, checkpoint,
+            amp_dtype=amp_dtype, scaler=scaler,
+        )
+        validation = evaluate_split(active, loaders['val'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
+        test = evaluate_split(active, loaders['test'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
         for name, member in active.items():
-            score = validation[name]['decode']['recall_at_8']
+            if selection_metric not in validation[name]['decode']:
+                raise ValueError(f'Selection metric {selection_metric!r} missing from validation decode metrics')
+            score = validation[name]['decode'][selection_metric]
             if score is None:
                 raise ValueError('Validation has no decode tokens')
             improved = score > member.best
@@ -272,20 +377,27 @@ def run_models(configs, output, resume=None):
                 'lr': member.optimizer.param_groups[0]['lr'],
                 'batch_size': training['batch_size'],
                 'validation': validation[name], 'test': test[name],
-                'best_validation_decode_recall_at_8': member.best,
+                f'best_validation_decode_{selection_metric}': member.best,
                 'early_stopping': member.early.state_dict(),
             }
+            if selection_metric != 'recall_at_8':
+                record['best_validation_decode_metric'] = member.best
             if member.scheduler and not member.schedule_by_step:
                 member.scheduler.step()
             if improved:
-                save_checkpoint(member.directory / 'best.pt', {
-                    **member.state_dict(), 'config': member.config, 'epoch': epoch,
-                })
+                best_payload = (
+                    {**member.state_dict(), 'model': weights_for_save(member.model, save_best_dtype)}
+                    if save_optimizer_in_best
+                    else {'model': weights_for_save(member.model, save_best_dtype), 'best': member.best}
+                )
+                best_payload.update({'config': member.config, 'epoch': epoch})
+                save_checkpoint(member.directory / 'best.pt', best_payload)
             record_epoch(member, record)
             # Full per-layer results live in metrics.jsonl.
             print(json.dumps({
                 'event': 'epoch_end', 'model': name, 'epoch': epoch, 'train_loss': record['train_loss'],
-                'val_decode_recall_at_8': score, 'test_decode_recall_at_8': test[name]['decode']['recall_at_8'],
+                f'val_decode_{selection_metric}': score,
+                f'test_decode_{selection_metric}': test[name]['decode'][selection_metric],
                 'early_stopped': member.early.stopped,
             }), flush=True)
         progress = Progress(epoch=epoch)
@@ -294,8 +406,8 @@ def run_models(configs, output, resume=None):
     for member in members.values():
         best = torch.load(member.directory / 'best.pt', map_location='cpu', weights_only=False)
         member.model.load_state_dict(best['model'])
-    validation = evaluate_split(members, loaders['val'], device, amp, features)
-    test = evaluate_split(members, loaders['test'], device, amp, features)
+    validation = evaluate_split(members, loaders['val'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
+    test = evaluate_split(members, loaders['test'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
     results = {}
     for name, member in members.items():
         result = {'validation': validation[name], 'test': test[name]}

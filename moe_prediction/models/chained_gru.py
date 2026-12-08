@@ -14,10 +14,10 @@ from .router_residual import load_routers
 class SparseTopKFeedback(nn.Module):
     """Embed only the Top-K predicted experts (eliminating 240-expert background noise) with differentiable weights."""
 
-    def __init__(self, width, top_k=16, emb_dim=64):
+    def __init__(self, width, top_k=16, emb_dim=64, num_experts=256):
         super().__init__()
         self.top_k = top_k
-        self.expert_embeddings = nn.Parameter(torch.empty(256, emb_dim))
+        self.expert_embeddings = nn.Parameter(torch.empty(num_experts, emb_dim))
         nn.init.normal_(self.expert_embeddings, std=emb_dim ** -0.5)
         self.proj = nn.Sequential(
             nn.LayerNorm(emb_dim),
@@ -36,17 +36,18 @@ class SparseTopKFeedback(nn.Module):
 class DeltaHRouterPrior(nn.Module):
     """Predict low-rank hidden-state evolution delta_h per target layer and project via frozen LLM router weights."""
 
-    def __init__(self, model_path, target_start, num_layers, width, rank=80, init_scale=2.5):
+    def __init__(self, model_path, target_start, num_layers, width, rank=80, init_scale=2.5,
+                 num_experts=256, hidden_size=2048):
         super().__init__()
         self.num_layers = num_layers
         if model_path and (Path(model_path) / 'model.safetensors.index.json').is_file():
             routers = load_routers(model_path, target_start, num_layers)
         else:
-            routers = torch.zeros(num_layers, 256, 2048)
+            routers = torch.zeros(num_layers, num_experts, hidden_size)
         self.register_buffer('routers', routers)
         self.norms = nn.ModuleList(nn.LayerNorm(width) for _ in range(num_layers))
         self.downs = nn.ModuleList(nn.Linear(width, rank) for _ in range(num_layers))
-        self.up = nn.Linear(rank, 2048, bias=False)
+        self.up = nn.Linear(rank, routers.shape[-1], bias=False)
         # Start from exact zero-shot router projection at step 0, then learn cross-layer hidden drift.
         nn.init.zeros_(self.up.weight)
         self.scale = nn.Parameter(torch.full((num_layers,), float(init_scale)))
@@ -85,10 +86,12 @@ class ChainedGRUPredictor(nn.Module):
         if num_layers < 1:
             raise ValueError('num_target_layers must be at least 1')
         self.num_layers = num_layers
+        self.num_experts = getattr(prediction, 'num_experts', 256)
+        self.hidden_size = getattr(prediction, 'hidden_size', 2048)
         self.is_p0_token_emb = bool(prediction.previous_token and prediction.token_embedding)
         base_width = prediction.input_width - prediction.extra_input_width
 
-        self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width)
+        self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width, stream_width=self.hidden_size)
         self.temporal = CausalGRUResidual(width, num_layers=gru_layers, dropout=dropout)
         self.attn = CausalSelfAttentionResidual(width, num_heads=attn_heads, dropout=dropout)
         self.blocks = nn.ModuleList(
@@ -96,7 +99,7 @@ class ChainedGRUPredictor(nn.Module):
         )
 
         self.heads = nn.ModuleList(
-            nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 256))
+            nn.Sequential(nn.LayerNorm(width), nn.Linear(width, self.num_experts))
             for _ in range(num_layers)
         )
         transitions = max(0, num_layers - 1)
@@ -111,7 +114,7 @@ class ChainedGRUPredictor(nn.Module):
             for _ in range(transitions)
         )
         self.router_feedbacks = nn.ModuleList(
-            SparseTopKFeedback(width, top_k=top_k_feedback, emb_dim=64)
+            SparseTopKFeedback(width, top_k=top_k_feedback, emb_dim=64, num_experts=self.num_experts)
             for _ in range(transitions)
         )
         self.g_h = nn.Parameter(torch.zeros(transitions))
@@ -125,6 +128,8 @@ class ChainedGRUPredictor(nn.Module):
                 width=width,
                 rank=delta_rank,
                 init_scale=prior_init_scale,
+                num_experts=self.num_experts,
+                hidden_size=self.hidden_size,
             )
             if use_router_prior
             else None
@@ -138,7 +143,11 @@ class ChainedGRUPredictor(nn.Module):
 
         state = z.flatten(0, -2)
         if self.router_prior is not None:
-            ref = hidden[..., 2048:4096] if self.is_p0_token_emb else hidden[..., :2048]
+            ref = (
+                hidden[..., self.hidden_size:2 * self.hidden_size]
+                if self.is_p0_token_emb
+                else hidden[..., :self.hidden_size]
+            )
             ref_flat = ref.flatten(0, -2)
         else:
             ref_flat = None
@@ -158,7 +167,7 @@ class ChainedGRUPredictor(nn.Module):
                     + gr * self.router_feedbacks[idx](logits)
                 )
 
-        return torch.stack(layer_outputs, dim=1).reshape(*hidden.shape[:-1], self.num_layers, 256)
+        return torch.stack(layer_outputs, dim=1).reshape(*hidden.shape[:-1], self.num_layers, self.num_experts)
 
 
 def build_chained_gru(

@@ -12,16 +12,18 @@ class Block(nn.Module):
 
 
 class ResMLP(nn.Module):
-    def __init__(self, input_width, width, layers, dropout):
+    def __init__(self, input_width, width, layers, dropout, num_layers=8, num_experts=256):
         super().__init__()
+        self.num_layers = num_layers
+        self.num_experts = num_experts
         self.input_projection = nn.Linear(input_width, width)
         self.blocks = nn.Sequential(*(Block(width, dropout) for _ in range(layers)))
-        self.output = nn.Linear(width, 8 * 256)
+        self.output = nn.Linear(width, num_layers * num_experts)
 
     def forward(self, batch):
         x = batch['hidden']
         x = self.blocks(self.input_projection(x))
-        return self.output(x).reshape(*x.shape[:-1], 8, 256)
+        return self.output(x).reshape(*x.shape[:-1], self.num_layers, self.num_experts)
 
 
 def build(config, module, model_path):

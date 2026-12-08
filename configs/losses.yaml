@@ -34,3 +34,33 @@ hard_bce_boundary:
     boundary_ranking:
       weight: 0.1
       margin: 0.1
+
+recall10_asymmetric:
+  terms:
+    hard_weighted_bce:
+      weight: 1.0
+      k: 10
+      fn_weight: 4.0
+      fp_weight: 1.0
+    ranking:
+      weight: 0.1
+      negatives: 16
+      margin: 1.0
+    boundary_ranking:
+      weight: 0.2
+      margin: 0.12
+
+recall12_slack_asl:
+  terms:
+    asymmetric_focal:
+      weight: 1.0
+      gamma_pos: 0.0
+      gamma_neg: 2.0
+      clip: 0.05
+      positive_weight: 2.0
+      negative_weight: 1.0
+    topk_recall_ranking:
+      weight: 0.2
+      k: 12
+      negatives: 16
+      margin: 0.5

@@ -64,3 +64,29 @@ class ExpertLossTest(unittest.TestCase):
         torch.testing.assert_close(compute_loss(logits, batch, legacy), compute_loss(logits, batch, composed))
         self.assertTrue(requires_teacher({'terms': {'kl': {'weight': 0.5}}}))
         self.assertFalse(requires_teacher({'terms': {'kl': {'weight': 0.0}}}))
+
+    def test_asymmetric_hard_bce_for_recall_k(self):
+        logits = torch.linspace(-3, 3, 16, requires_grad=True)
+        labels = torch.tensor([1.0] * 4 + [0.0] * 12)
+        # Top-6 predicted are indices 10..15 (all negatives), so all 4 positives are FN, 6 negatives are FP.
+        loss = hard_weighted_bce(logits, labels, k=6, fn_weight=4.0, fp_weight=1.5)
+        weights = torch.tensor([4.0] * 4 + [1.0] * 6 + [1.5] * 6)
+        expected = (weights * F.binary_cross_entropy_with_logits(logits, labels, reduction='none')).mean()
+        torch.testing.assert_close(loss, expected)
+
+    def test_asymmetric_focal_and_topk_recall_ranking(self):
+        logits = torch.linspace(-3, 3, 16, requires_grad=True)
+        targets = torch.arange(4)
+        batch = {'target_ids': targets, 'mask': torch.tensor(True)}
+        cfg = {
+            'terms': {
+                'asymmetric_focal': {'weight': 1.0, 'gamma_pos': 0.0, 'gamma_neg': 2.0, 'clip': 0.05},
+                'topk_recall_ranking': {'weight': 0.5, 'k': 6, 'negatives': 4, 'margin': 0.5},
+            }
+        }
+        loss = compute_loss(logits, batch, cfg)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        # Top-2 negatives (indices 14, 15) are slack for k=6 with 4 positives, so ranking skips them
+        # and only penalizes negatives at ranks 2..5 (indices 10..13) against positives (indices 0..3).
+        self.assertTrue(torch.all(logits.grad[:4] < 0))

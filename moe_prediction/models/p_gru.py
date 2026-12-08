@@ -13,14 +13,14 @@ from .staged_feedback import RouterFeedback, STAGE1_LAYERS, residual_transform
 class DualNormGatedEncoder(nn.Module):
     """Normalize current hidden, optional auxiliary hidden streams (e.g. prev L39), and router features separately, then fuse."""
 
-    def __init__(self, hidden_width, extra_width, width):
+    def __init__(self, hidden_width, extra_width, width, stream_width=2048):
         super().__init__()
-        if hidden_width < 2048 or hidden_width % 2048 != 0:
-            raise ValueError(f'hidden_width ({hidden_width}) must be a positive multiple of 2048')
+        if hidden_width < stream_width or hidden_width % stream_width != 0:
+            raise ValueError(f'hidden_width ({hidden_width}) must be a positive multiple of {stream_width}')
         self.hidden_width = hidden_width
         self.extra_width = extra_width
-        self.stream_width = 2048
-        self.num_streams = hidden_width // 2048
+        self.stream_width = stream_width
+        self.num_streams = hidden_width // stream_width
 
         if self.num_streams == 1:
             self.hidden_norm = nn.LayerNorm(hidden_width)
@@ -144,23 +144,31 @@ class StagedGRUHybrid(nn.Module):
             raise ValueError('StagedGRUHybrid requires at least 2 target layers')
         self.num_layers = num_layers
         self.stage1_layers = stage1_layers
+        self.num_experts = getattr(prediction, 'num_experts', 256)
+        self.hidden_size = getattr(prediction, 'hidden_size', 2048)
         hidden_width = 2 * width
         base_width = prediction.input_width - prediction.extra_input_width
 
-        self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width)
+        self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width, stream_width=self.hidden_size)
         self.temporal = CausalGRUResidual(width, num_layers=gru_layers, dropout=dropout)
         self.attn = CausalSelfAttentionResidual(width, num_heads=attn_heads, dropout=dropout) if use_attn else None
         self.blocks = nn.ModuleList(
             residual_transform(width, hidden_width) for _ in range(backbone_blocks)
         )
-        self.head1 = nn.Linear(width, stage1_layers * 256)
-        self.head2 = nn.Linear(width, (num_layers - stage1_layers) * 256)
+        self.head1 = nn.Linear(width, stage1_layers * self.num_experts)
+        self.head2 = nn.Linear(width, (num_layers - stage1_layers) * self.num_experts)
         self.hidden_feedback = residual_transform(width, hidden_width)
         self.g_h = nn.Parameter(torch.tensor(-3.0))
-        self.router_feedback = RouterFeedback(stage1_layers, width)
+        self.router_feedback = RouterFeedback(stage1_layers, width, num_experts=self.num_experts)
         self.g_r = nn.Parameter(torch.tensor(-3.0))
         self.router_prior = (
-            FrozenRouterPrior(model_path, prediction.target_start, num_layers)
+            FrozenRouterPrior(
+                model_path,
+                prediction.target_start,
+                num_layers,
+                num_experts=self.num_experts,
+                hidden_size=self.hidden_size,
+            )
             if use_router_prior
             else None
         )
@@ -173,13 +181,13 @@ class StagedGRUHybrid(nn.Module):
         flat = z.flatten(0, -2)
         for block in self.blocks:
             flat = flat + block(flat)
-        stage1 = self.head1(flat).reshape(-1, self.stage1_layers, 256)
+        stage1 = self.head1(flat).reshape(-1, self.stage1_layers, self.num_experts)
         z2 = flat + self.g_h.sigmoid() * self.hidden_feedback(flat)
         z2 = z2 + self.g_r.sigmoid() * self.router_feedback(stage1)
-        stage2 = self.head2(z2).reshape(-1, self.num_layers - self.stage1_layers, 256)
-        out = torch.cat((stage1, stage2), dim=1).reshape(*hidden.shape[:-1], self.num_layers, 256)
+        stage2 = self.head2(z2).reshape(-1, self.num_layers - self.stage1_layers, self.num_experts)
+        out = torch.cat((stage1, stage2), dim=1).reshape(*hidden.shape[:-1], self.num_layers, self.num_experts)
         if self.router_prior is not None:
-            out = out + self.router_prior(hidden[..., :2048])
+            out = out + self.router_prior(hidden[..., :self.hidden_size])
         return out
 
 
@@ -189,20 +197,22 @@ class PreLNDepthGRU(nn.Module):
     def __init__(self, prediction, *, width=304, depth=6, gru_layers=1, dropout=0.1):
         super().__init__()
         self.num_layers = getattr(prediction, 'num_target_layers', 8)
+        self.num_experts = getattr(prediction, 'num_experts', 256)
+        self.hidden_size = getattr(prediction, 'hidden_size', 2048)
         base_width = prediction.input_width - prediction.extra_input_width
-        self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width)
+        self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width, stream_width=self.hidden_size)
         self.temporal = CausalGRUResidual(width, num_layers=gru_layers, dropout=dropout)
         self.blocks = nn.ModuleList(
             PreLNResBlock(width, width, dropout=dropout) for _ in range(depth)
         )
-        self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, self.num_layers * 256))
+        self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, self.num_layers * self.num_experts))
 
     def forward(self, batch):
         hidden = batch['hidden']
         z = self.temporal(self.encoder(hidden))
         for block in self.blocks:
             z = block(z)
-        return self.head(z).reshape(*hidden.shape[:-1], self.num_layers, 256)
+        return self.head(z).reshape(*hidden.shape[:-1], self.num_layers, self.num_experts)
 
 
 def build_staged_gru(

@@ -9,6 +9,7 @@ training:
   optimizer: adamw
   scheduler: cosine
   bf16: true
+  save_best_dtype: bfloat16
   gradient_clip: 1.0
   log_interval_seconds: 60
   checkpoint_interval_seconds: 300

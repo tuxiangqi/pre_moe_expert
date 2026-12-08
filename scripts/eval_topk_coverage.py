@@ -28,7 +28,7 @@ from moe_prediction.evaluator import to_device
 from moe_prediction.models import build_model
 from moe_prediction.models.features import InputFeatures
 from moe_prediction.models.router_history import RouterHistoryPredictor
-from moe_prediction.predictions import resolve_prediction
+from moe_prediction.predictions import resolve_prediction, with_model_metadata
 
 
 def _natural_key(text: str):
@@ -153,17 +153,6 @@ def evaluate_target_topk(target: dict, ks: list[int], split: str = 'test',
     module = pred_spec['module']
     prediction = None if 'scheme' in pred_spec else resolve_prediction(pred_spec)
 
-    # Load model with exact training-time prediction config first.
-    model_path = cfg.get('model_path', cfg['data'].get('model_path'))
-    if cfg.get('router_history'):
-        model = RouterHistoryPredictor(cfg['model'], prediction, model_path)
-    else:
-        model = build_model(cfg['model'], prediction or module, model_path)
-
-    ckpt = torch.load(model_dir / 'best.pt', map_location='cpu', weights_only=False)
-    model.load_state_dict(ckpt['model'])
-    model = model.to(device).eval()
-
     # For dataset loading: always read router_weights_topk.bin if present on disk so we can compute weighted coverage,
     # while only passing weighted router inputs into InputFeatures if the model itself was trained with them.
     trained_weighted_inputs = bool(prediction is not None and prediction.weighted_router_features)
@@ -180,6 +169,25 @@ def evaluate_target_topk(target: dict, ks: list[int], split: str = 'test',
         prediction=ds_prediction,
         return_teacher_logits=False,
     )
+    if prediction is not None:
+        prediction = with_model_metadata(
+            prediction,
+            hidden_size=dataset.hidden_size,
+            num_experts=dataset.num_experts,
+            top_k=dataset.top_k,
+            num_model_layers=dataset.num_layers,
+        )
+
+    # Load model with exact training-time prediction config.
+    model_path = cfg.get('model_path', cfg['data'].get('model_path'))
+    if cfg.get('router_history'):
+        model = RouterHistoryPredictor(cfg['model'], prediction, model_path)
+    else:
+        model = build_model(cfg['model'], prediction or module, model_path)
+
+    ckpt = torch.load(model_dir / 'best.pt', map_location='cpu', weights_only=False)
+    model.load_state_dict(ckpt['model'])
+    model = model.to(device).eval()
 
     bs = batch_size_override or cfg['training']['batch_size']
     workers = cfg['data']['num_workers'] if num_workers_override is None else num_workers_override
@@ -199,8 +207,8 @@ def evaluate_target_topk(target: dict, ks: list[int], split: str = 'test',
 
     ks = sorted(set(int(k) for k in ks))
     max_k = max(ks)
-    if not 1 <= max_k <= 256:
-        raise ValueError(f'Top-K values must lie within [1, 256], got {ks}')
+    if not 1 <= max_k <= dataset.num_experts:
+        raise ValueError(f'Top-K values must lie within [1, {dataset.num_experts}], got {ks}')
 
     num_layers = prediction.num_target_layers if prediction is not None else 8
     hit_counts = {k: torch.zeros((2, num_layers), dtype=torch.int64, device=device) for k in ks}
@@ -264,7 +272,7 @@ def evaluate_target_topk(target: dict, ks: list[int], split: str = 'test',
         sub_res = {'tokens': count, 'by_k': {}}
         for k in ks:
             if count > 0:
-                per_layer_cov = (hit_counts[k][subset_idx].double() / (8 * count)).tolist()
+                per_layer_cov = (hit_counts[k][subset_idx].double() / (dataset.top_k * count)).tolist()
                 per_layer_all8 = (all8_counts[k][subset_idx].double() / count).tolist()
                 per_layer_wcov = (
                     (weight_sums[k][subset_idx] / count).tolist() if has_weights else None

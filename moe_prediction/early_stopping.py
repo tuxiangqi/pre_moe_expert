@@ -1,4 +1,4 @@
-"""Early stopping on validation Decode Recall@8 (larger is better)."""
+"""Early stopping on validation metric (larger is better)."""
 import math
 
 
