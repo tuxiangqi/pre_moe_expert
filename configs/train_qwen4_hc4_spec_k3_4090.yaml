@@ -21,8 +21,8 @@ spec_verify:
 data:
   root: /cto_labs/tuxiangqi/datasets/moe_qwen4_500x5_hc4_phaseA
   sequence_length: 60
-  num_workers: 8
-  prefetch_factor: 6
+  num_workers: 4
+  prefetch_factor: 2
 
 _spec_k3_training: &spec_k3_training
   batch_size: 128
