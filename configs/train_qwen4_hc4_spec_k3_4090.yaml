@@ -21,8 +21,8 @@ spec_verify:
 data:
   root: /cto_labs/tuxiangqi/datasets/moe_qwen4_500x5_hc4_phaseA
   sequence_length: 60
-  num_workers: 6
-  prefetch_factor: 4
+  num_workers: 8
+  prefetch_factor: 6
 
 _spec_k3_training: &spec_k3_training
   batch_size: 128
@@ -83,12 +83,41 @@ _r10_kl_loss: &r10_kl_loss
       weight: 0.2
       margin: 0.12
 
+_dw8_kl_loss: &dw8_kl_loss
+  decode_weight: 8.0
+  terms:
+    hard_weighted_bce:
+      weight: 1.0
+    kl:
+      weight: 0.12
+      temperature: 1.5
+    ranking:
+      weight: 0.1
+      negatives: 16
+      margin: 1.0
+    boundary_ranking:
+      weight: 0.2
+      margin: 0.12
+
+# 6 complementary models per GPU (co-trained in parallel via multi_stream + torch.compile)
 _p0_spec_models: &p0_spec_models
   spec_k3_p0_v2_w352_r10_kl:
     path: moe_prediction.models.chained_gru:hc4_p0_chain_w352_v2
     loss: *r10_kl_loss
+  spec_k3_p0_v2_w352_r10_nokl:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w352_v2
+    loss: *r10_loss
+  spec_k3_p0_v2_w352_dw8_kl:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w352_v2
+    loss: *dw8_kl_loss
   spec_k3_p0_w256_prior_r10_kl:
     path: moe_prediction.models.chained_gru:hc4_p0_chain_w256_prior
+    loss: *r10_kl_loss
+  spec_k3_p0_w256_prior_dw8_kl:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w256_prior
+    loss: *dw8_kl_loss
+  spec_k3_p0_staged_attn_w288_prior_r10_kl:
+    path: moe_prediction.models.p_gru:hc4_staged_gru_attn_w288_prior
     loss: *r10_kl_loss
 
 _hc4_spec_models: &hc4_spec_models
@@ -98,6 +127,18 @@ _hc4_spec_models: &hc4_spec_models
   spec_k3_hc4_v2_r10_nokl:
     path: moe_prediction.models.chained_gru:hc4_chain_w280_v2_prior
     loss: *r10_loss
+  spec_k3_hc4_v2_dw8_kl:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_v2_prior
+    loss: *dw8_kl_loss
+  spec_k3_hc4_v1_r10_kl:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_prior
+    loss: *r10_kl_loss
+  spec_k3_hc4_deep_r10_kl:
+    path: moe_prediction.models.chained_gru:hc4_chain_w256_prior_deep
+    loss: *r10_kl_loss
+  spec_k3_hc4_staged_attn_r10_kl:
+    path: moe_prediction.models.p_gru:hc4_staged_gru_attn_w288_prior
+    loss: *r10_kl_loss
 
 # Exact same 40-layer prefetch schedule as Phase A full (P0..P9):
 #   P0: L0-4 (5 layers, prev L39 HC4 + 3-token embeddings)
