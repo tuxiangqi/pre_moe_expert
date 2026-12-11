@@ -21,6 +21,7 @@ from .models.features import InputFeatures
 from .models.router_history import RouterHistoryPredictor
 from .predictions import resolve_prediction, with_model_metadata
 from .run_info import write_run_meta
+from .spec_verify import resolve_spec_verify_config
 
 
 def unwrap_model(model):
@@ -259,10 +260,13 @@ def train_epoch(active, loader, sampler, progress, features, device, amp, checkp
 
     for batch in loader:
         loader_wait += time.monotonic() - last_batch_end
-        count = int(batch['mask'].sum())
         samples += batch['mask'].shape[0]
-        tokens += count
         batch = features(to_device(batch, device))
+        count = int(batch['mask'].sum())
+        if count == 0:
+            last_batch_end = time.monotonic()
+            continue
+        tokens += count
         if use_multi_stream:
             main_stream = torch.cuda.current_stream(device)
             ready = torch.cuda.Event()
@@ -320,7 +324,7 @@ def run_models(configs, output, resume=None):
     cfg = next(iter(configs.values()))
     training = cfg['training']
     for name, config in configs.items():
-        inputs = ('seed', 'device', 'data', 'prediction', 'model_path', 'router_history')
+        inputs = ('seed', 'device', 'data', 'prediction', 'model_path', 'router_history', 'spec_verify')
         if any(config.get(key) != cfg.get(key) for key in inputs):
             raise ValueError(f'{name}: grouped models must share the same input and data settings')
         shared = ('batch_size', 'bf16', 'amp_dtype', 'epochs', 'shuffle_block_size',
@@ -344,6 +348,7 @@ def run_models(configs, output, resume=None):
     out.mkdir(parents=True, exist_ok=True)
     loaders, sampler, splits = build_loaders(cfg, prediction, device,
                                              any(requires_teacher(config['loss']) for config in configs.values()))
+    spec_verify = resolve_spec_verify_config(cfg.get('spec_verify'))
     train_ds = loaders['train'].dataset
     if prediction is not None:
         prediction = with_model_metadata(
@@ -353,6 +358,7 @@ def run_models(configs, output, resume=None):
             top_k=train_ds.top_k,
             num_model_layers=train_ds.num_layers,
             hc_count=train_ds.hc_count,
+            max_draft_len=(spec_verify.max_draft_len if spec_verify is not None else 0),
         )
     eval_ks, selection_metric = resolve_eval_ks(training, train_ds.top_k)
     save_best_dtype = training.get('save_best_dtype')
@@ -362,7 +368,7 @@ def run_models(configs, output, resume=None):
     compile_mode = resolve_compile_mode(training, device, multi_stream=multi_stream)
 
     model_path = cfg.get('model_path', cfg['data'].get('model_path'))
-    features = InputFeatures(prediction, model_path, router_history=cfg.get('router_history', False)).to(device)
+    features = InputFeatures(prediction, model_path, router_history=cfg.get('router_history', False), spec_verify=spec_verify).to(device)
     grouped = len(configs) > 1
     members = {name: build_member(config, out / name if grouped else out, prediction, model_path, device)
                for name, config in configs.items()}
@@ -395,7 +401,17 @@ def run_models(configs, output, resume=None):
         member.directory.mkdir(exist_ok=True)
         (member.directory / 'config.yaml').write_text(yaml.safe_dump(member.config, sort_keys=False))
     (out / 'splits.json').write_text(json.dumps(splits, indent=2))
-    write_run_meta(out, extra={'prediction': module, 'models': list(members)})
+    run_meta_extra = {'prediction': module, 'models': list(members)}
+    if spec_verify is not None:
+        run_meta_extra['spec_verify'] = spec_verify.to_metadata()
+        torch.save(
+            {
+                **spec_verify.to_metadata(),
+                'hidden_mask': features.hidden_mask.detach().cpu(),
+            },
+            out / 'shared_spec_masks.pt',
+        )
+    write_run_meta(out, extra=run_meta_extra)
 
     def checkpoint(state):
         save_progress(last_path, members, splits, state, device)
@@ -443,12 +459,19 @@ def run_models(configs, output, resume=None):
                 save_checkpoint(member.directory / 'best.pt', best_payload)
             record_epoch(member, record)
             # Full per-layer results live in metrics.jsonl.
-            print(json.dumps({
+            epoch_log = {
                 'event': 'epoch_end', 'model': name, 'epoch': epoch, 'train_loss': record['train_loss'],
                 f'val_decode_{selection_metric}': score,
                 f'test_decode_{selection_metric}': test[name]['decode'][selection_metric],
                 'early_stopped': member.early.stopped,
-            }), flush=True)
+            }
+            if 'by_draft_len' in validation[name]:
+                epoch_log['val_decode_by_len'] = {
+                    dl: round(v['decode'][selection_metric], 5)
+                    for dl, v in validation[name]['by_draft_len'].items()
+                    if v['decode'].get(selection_metric) is not None
+                }
+            print(json.dumps(epoch_log), flush=True)
         progress = Progress(epoch=epoch)
         checkpoint(progress)
 

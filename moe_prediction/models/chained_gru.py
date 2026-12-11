@@ -193,6 +193,8 @@ class ChainedGRUPredictor(nn.Module):
             self.encoder = DualNormGatedEncoder(
                 base_width, prediction.extra_input_width, width, stream_width=self.hidden_size
             )
+        max_draft_len = int(getattr(prediction, 'max_draft_len', 0))
+        self.slot_pos_emb = nn.Parameter(torch.zeros(1, max_draft_len, width)) if max_draft_len > 0 else None
         self.temporal = CausalGRUResidual(width, num_layers=gru_layers, dropout=dropout)
         self.attn = CausalSelfAttentionResidual(width, num_heads=attn_heads, dropout=dropout)
         self.blocks = nn.ModuleList(
@@ -240,7 +242,10 @@ class ChainedGRUPredictor(nn.Module):
 
     def forward(self, batch):
         hidden = batch['hidden']
-        z = self.attn(self.temporal(self.encoder(hidden)))
+        x = self.encoder(hidden)
+        if self.slot_pos_emb is not None:
+            x = x + self.slot_pos_emb[:, :x.size(1), :]
+        z = self.attn(self.temporal(x))
         for block in self.blocks:
             z = block(z)
 

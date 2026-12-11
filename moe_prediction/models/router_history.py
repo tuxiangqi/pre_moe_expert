@@ -20,12 +20,20 @@ class RouterHistoryPredictor(nn.Module):
         self.backbone = build_model(model_config, extended, model_path)
 
     def forward(self, batch):
+        spec_masked = batch.get('spec_verify_masked')
         history = self.project(batch['router_history']).flatten(-2)
-        history = history.masked_fill(~batch['has_router_history'].unsqueeze(-1), 0)
+        if spec_masked is not None:
+            # Preserve the projected shared router mask on masked draft slots;
+            # only zero out unmasked slots that genuinely have no previous-step history.
+            zero_hist = (~batch['has_router_history']) & (~spec_masked)
+            history = history.masked_fill(zero_hist.unsqueeze(-1), 0)
+        else:
+            history = history.masked_fill(~batch['has_router_history'].unsqueeze(-1), 0)
         parts = [batch['hidden'], history.to(batch['hidden'].dtype)]
         if self.curr_project is not None:
             curr = self.curr_project(batch['curr_router']).flatten(-2)
-            curr = curr.masked_fill(~batch['mask'].unsqueeze(-1), 0)
+            if spec_masked is None:
+                curr = curr.masked_fill(~batch['mask'].unsqueeze(-1), 0)
             parts.append(curr.to(batch['hidden'].dtype))
         hidden = torch.cat(parts, dim=-1)
         return self.backbone({**batch, 'hidden': hidden})

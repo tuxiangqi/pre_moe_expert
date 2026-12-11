@@ -19,6 +19,7 @@ class Prediction:
     top_k: int = 8
     num_model_layers: int = 40
     hc_count: int = 1
+    max_draft_len: int = 0
 
     @property
     def base_hidden_streams(self):
@@ -84,11 +85,12 @@ def resolve_prediction(spec, *, hidden_size=2048, num_experts=256, top_k=8, num_
             top_k=int(spec.get('top_k', top_k)),
             num_model_layers=resolved_layers,
             hc_count=int(spec.get('hc_count', hc_count)),
+            max_draft_len=int(spec.get('max_draft_len', 0)),
         )
     return load_prediction(spec['module'])
 
 
-def with_model_metadata(prediction, *, hidden_size, num_experts, top_k, num_model_layers, hc_count=1):
+def with_model_metadata(prediction, *, hidden_size, num_experts, top_k, num_model_layers, hc_count=1, max_draft_len=None):
     if prediction is None:
         return None
     return replace(
@@ -98,4 +100,5 @@ def with_model_metadata(prediction, *, hidden_size, num_experts, top_k, num_mode
         top_k=top_k,
         num_model_layers=num_model_layers,
         hc_count=hc_count,
+        max_draft_len=prediction.max_draft_len if max_draft_len is None else int(max_draft_len),
     )

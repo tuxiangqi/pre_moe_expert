@@ -1,0 +1,146 @@
+base: training.yaml
+includes:
+  data: data.yaml
+  losses: losses.yaml
+model_path: /cto_labs/tuxiangqi/models/Qwen4-35B-A3B
+router_history: true
+
+# Speculative decoding verification (incremental prefill, fixed K=3 window).
+# Globally shared collision-free masks across all 10 modules (P0..P9):
+#   - token_mask_id: 248063 (<|fim_pad|> in Qwen4-35B-A3B)
+#   - hidden_mask_seed: 20261211 (deterministic Rademacher {-1, +1} per HC4 stream)
+#   - router_mask_value: -1.0 (strictly negative, disjoint from real >=0 router weights)
+spec_verify:
+  enabled: true
+  max_draft_len: 3
+  length_probs: [0.3333333333, 0.3333333333, 0.3333333333]
+  token_mask_id: 248063
+  hidden_mask_seed: 20261211
+  router_mask_value: -1.0
+
+data:
+  root: /cto_labs/tuxiangqi/datasets/moe_qwen4_500x5_hc4_phaseA
+  sequence_length: 60
+  num_workers: 6
+  prefetch_factor: 4
+
+_spec_k3_training: &spec_k3_training
+  batch_size: 128
+  shuffle_block_size: 4096
+  learning_rate: 0.00025
+  weight_decay: 0.01
+  epochs: 35
+  optimizer: adamw
+  scheduler: cosine_steps
+  bf16: true
+  multi_stream: true
+  compile: true
+  save_best_dtype: bfloat16
+  gradient_clip: 1.0
+  log_interval_seconds: 60
+  checkpoint_interval_seconds: 300
+  eval_ks: [8, 10, 12, 16]
+  selection_metric: recall_at_8
+  early_stopping:
+    enabled: true
+    patience: 5
+    min_delta: 0.0001
+  min_lr: 1.5e-05
+  decay_steps: 450000
+
+_r10_loss: &r10_loss
+  decode_weight: 8.0
+  terms:
+    hard_weighted_bce:
+      weight: 1.0
+      k: 10
+      fn_weight: 4.0
+      fp_weight: 1.0
+    ranking:
+      weight: 0.1
+      negatives: 16
+      margin: 1.0
+    boundary_ranking:
+      weight: 0.2
+      margin: 0.12
+
+_r10_kl_loss: &r10_kl_loss
+  decode_weight: 8.0
+  terms:
+    hard_weighted_bce:
+      weight: 1.0
+      k: 10
+      fn_weight: 4.0
+      fp_weight: 1.0
+    kl:
+      weight: 0.12
+      temperature: 1.5
+    ranking:
+      weight: 0.1
+      negatives: 16
+      margin: 1.0
+    boundary_ranking:
+      weight: 0.2
+      margin: 0.12
+
+_p0_spec_models: &p0_spec_models
+  spec_k3_p0_v2_w352_r10_kl:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w352_v2
+    loss: *r10_kl_loss
+  spec_k3_p0_w256_prior_r10_kl:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w256_prior
+    loss: *r10_kl_loss
+
+_hc4_spec_models: &hc4_spec_models
+  spec_k3_hc4_v2_r10_kl:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_v2_prior
+    loss: *r10_kl_loss
+  spec_k3_hc4_v2_r10_nokl:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_v2_prior
+    loss: *r10_loss
+
+# Exact same 40-layer prefetch schedule as Phase A full (P0..P9):
+#   P0: L0-4 (5 layers, prev L39 HC4 + 3-token embeddings)
+#   P1..P8: 4 layers each, triggered right after full_attention (L3, 7, 11, 15, 19, 23, 27, 31)
+#   P9: L37-39 (3 layers, triggered right after full_attention L35)
+predictions:
+  P0:
+    prediction: {target_start: 0, num_target_layers: 5, hidden_layer: 39, previous_token: true, token_embedding: true, weighted_router_features: true}
+    training: *spec_k3_training
+    models: *p0_spec_models
+  P1:
+    prediction: {target_start: 5, num_target_layers: 4, hidden_layer: 3, curr_router_layers: [0, 1, 2, 3], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
+  P2:
+    prediction: {target_start: 9, num_target_layers: 4, hidden_layer: 7, curr_router_layers: [4, 5, 6, 7], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
+  P3:
+    prediction: {target_start: 13, num_target_layers: 4, hidden_layer: 11, curr_router_layers: [8, 9, 10, 11], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
+  P4:
+    prediction: {target_start: 17, num_target_layers: 4, hidden_layer: 15, curr_router_layers: [12, 13, 14, 15], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
+  P5:
+    prediction: {target_start: 21, num_target_layers: 4, hidden_layer: 19, curr_router_layers: [16, 17, 18, 19], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
+  P6:
+    prediction: {target_start: 25, num_target_layers: 4, hidden_layer: 23, curr_router_layers: [20, 21, 22, 23], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
+  P7:
+    prediction: {target_start: 29, num_target_layers: 4, hidden_layer: 27, curr_router_layers: [24, 25, 26, 27], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
+  P8:
+    prediction: {target_start: 33, num_target_layers: 4, hidden_layer: 31, curr_router_layers: [28, 29, 30, 31], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
+  P9:
+    prediction: {target_start: 37, num_target_layers: 3, hidden_layer: 35, curr_router_layers: [32, 33, 34, 35], weighted_router_features: true}
+    training: *spec_k3_training
+    models: *hc4_spec_models
