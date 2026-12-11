@@ -1,0 +1,114 @@
+base: training.yaml
+includes:
+  data: data.yaml
+  losses: losses.yaml
+model_path: /cognitive_comp/tuxiangqi/models/Qwen4-35B-A3B
+router_history: true
+
+data:
+  root: /cognitive_comp/tuxiangqi/datas/moe_qwen4_500*5
+  sequence_length: 64
+  num_workers: 6
+  prefetch_factor: 4
+
+_stride4_training: &stride4_training
+  batch_size: 128
+  shuffle_block_size: 4096
+  learning_rate: 0.00025
+  weight_decay: 0.01
+  epochs: 35
+  optimizer: adamw
+  scheduler: cosine_steps
+  bf16: true
+  save_best_dtype: bfloat16
+  gradient_clip: 1.0
+  log_interval_seconds: 60
+  checkpoint_interval_seconds: 300
+  eval_ks: [8, 10, 12, 16]
+  selection_metric: recall_at_8
+  early_stopping:
+    enabled: true
+    patience: 5
+    min_delta: 0.0001
+  min_lr: 1.5e-05
+  decay_steps: 450000
+
+_decode8_boundary_loss: &decode8_boundary_loss
+  decode_weight: 8.0
+  terms:
+    hard_weighted_bce:
+      weight: 1.0
+    ranking:
+      weight: 0.1
+      negatives: 16
+      margin: 1.0
+    boundary_ranking:
+      weight: 0.2
+      margin: 0.12
+
+# Top-3 complementary models per group (all strictly <= 6.60M total parameters).
+_p0_models: &p0_models
+  p0_chain_w280_prior_dw8:
+    path: moe_prediction.models.chained_gru:p0_chain_w280_prior
+    loss: *decode8_boundary_loss
+  p0_chain_w352_dw8:
+    path: moe_prediction.models.chained_gru:p0_chain_w352
+    loss: *decode8_boundary_loss
+  p0_staged_gru_attn_w384:
+    path: moe_prediction.models.p_gru:staged_gru_attn_w384
+    loss: *decode8_boundary_loss
+
+_dual_hc_models: &dual_hc_models
+  dual_chain_w280_prior_dw8:
+    path: moe_prediction.models.chained_gru:dual_chain_w280_prior
+    loss: *decode8_boundary_loss
+  dual_chain_w352_dw8:
+    path: moe_prediction.models.chained_gru:dual_chain_w352
+    loss: *decode8_boundary_loss
+  staged_gru_attn_w312_prior_dw8:
+    path: moe_prediction.models.p_gru:staged_gru_attn_w312_prior
+    loss: *decode8_boundary_loss
+
+# Plan A (77.1 Slurm cluster): Fixed 2-layer lookahead, 4-layer target block, dual consecutive
+# current-token hidden layers [H[s], H[s-1]] on layer_first dataset.
+predictions:
+  P0:
+    prediction: {target_start: 0, num_target_layers: 4, hidden_layer: 39, previous_token: true, token_embedding: true, weighted_router_features: true}
+    training: *stride4_training
+    models: *p0_models
+  P1:
+    prediction: {target_start: 4, num_target_layers: 4, hidden_layer: 2, aux_curr_hidden_layer: 1, curr_router_layers: [0, 1, 2], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models
+  P2:
+    prediction: {target_start: 8, num_target_layers: 4, hidden_layer: 6, aux_curr_hidden_layer: 5, curr_router_layers: [3, 4, 5, 6], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models
+  P3:
+    prediction: {target_start: 12, num_target_layers: 4, hidden_layer: 10, aux_curr_hidden_layer: 9, curr_router_layers: [7, 8, 9, 10], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models
+  P4:
+    prediction: {target_start: 16, num_target_layers: 4, hidden_layer: 14, aux_curr_hidden_layer: 13, curr_router_layers: [11, 12, 13, 14], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models
+  P5:
+    prediction: {target_start: 20, num_target_layers: 4, hidden_layer: 18, aux_curr_hidden_layer: 17, curr_router_layers: [15, 16, 17, 18], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models
+  P6:
+    prediction: {target_start: 24, num_target_layers: 4, hidden_layer: 22, aux_curr_hidden_layer: 21, curr_router_layers: [19, 20, 21, 22], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models
+  P7:
+    prediction: {target_start: 28, num_target_layers: 4, hidden_layer: 26, aux_curr_hidden_layer: 25, curr_router_layers: [23, 24, 25, 26], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models
+  P8:
+    prediction: {target_start: 32, num_target_layers: 4, hidden_layer: 30, aux_curr_hidden_layer: 29, curr_router_layers: [27, 28, 29, 30], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models
+  P9:
+    prediction: {target_start: 36, num_target_layers: 4, hidden_layer: 34, aux_curr_hidden_layer: 33, curr_router_layers: [31, 32, 33, 34], weighted_router_features: true}
+    training: *stride4_training
+    models: *dual_hc_models

@@ -122,3 +122,22 @@ class TrainingTest(unittest.TestCase):
                     self.assertEqual(len(row[subset]['decode']['per_layer_recall_at_8']), 8)
             self.assertNotIn('recall_at_12', metrics)
             self.assertNotIn('recall_at_16', metrics)
+
+    def test_multi_stream_and_compile_helpers_and_unwrap(self):
+        from types import SimpleNamespace
+        from moe_prediction.trainer import resolve_compile_mode, unwrap_model, weights_for_save
+
+        cpu = torch.device('cpu')
+        cuda = torch.device('cuda')
+        self.assertIsNone(resolve_compile_mode({'compile': True}, cpu))
+        self.assertIsNone(resolve_compile_mode({'compile': False}, cuda))
+        self.assertEqual(resolve_compile_mode({'compile': True}, cuda), 'default')
+        self.assertEqual(resolve_compile_mode({'compile': 'reduce-overhead'}, cuda, multi_stream=False), 'reduce-overhead')
+        self.assertEqual(resolve_compile_mode({'compile': 'reduce-overhead'}, cuda, multi_stream=True), 'default')
+
+        base = torch.nn.Linear(8, 4)
+        wrapped = SimpleNamespace(_orig_mod=base)
+        self.assertIs(unwrap_model(wrapped), base)
+        saved = weights_for_save(wrapped, 'bfloat16')
+        self.assertEqual(set(saved.keys()), {'weight', 'bias'})
+        self.assertEqual(saved['weight'].dtype, torch.bfloat16)

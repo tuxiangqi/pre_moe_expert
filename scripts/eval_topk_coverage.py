@@ -176,6 +176,7 @@ def evaluate_target_topk(target: dict, ks: list[int], split: str = 'test',
             num_experts=dataset.num_experts,
             top_k=dataset.top_k,
             num_model_layers=dataset.num_layers,
+            hc_count=dataset.hc_count,
         )
 
     # Load model with exact training-time prediction config.

@@ -84,6 +84,20 @@ uv run python train.py --prediction P1 --output runs/P1_experiment --resume
 
 两个 P0 默认共训 MLP512 和 ResMLP256，P1–P4 各自默认共训八个实验，每次用 `--prediction` 启动一组。组内每个数据划分共用一个 DataLoader，每批数据传到 GPU 一次，组内模型依次完成更新。每个实验通过自己的 `loss` 引用一份损失配方，也可以在自己的 `training` 中覆盖学习率、调度器和早停。每个实验有独立的优化器、调度器、best 和早停状态。
 
+### 同卡多模型并发与编译加速（`multi_stream` & `compile`）
+
+同组多模型共训时，可在 `training` 配置中开启以下两项 GPU 加速选项（默认均关闭，向后兼容）：
+
+```yaml
+training:
+  multi_stream: true    # CUDA 上为组内每个活跃模型分配独立 CUDA Stream 并发提交核函数，充分利用空闲 SM
+  compile: true         # 在 CUDA 上对每个模型启用 torch.compile 融合小算子（也可直接填模式字符串，如 "default"）
+  compile_mode: default # 可选；与 multi_stream 同开时会自动避免 CUDA Graphs 冲突并回退到 default
+```
+
+- **Checkpoint 无缝兼容**：保存/恢复 `best.pt` 与 `last.pt` 时自动解包 `torch.compile` 的 `_orig_mod`，编译与非编译权重可自由互换续训。
+- **4 路 Hyper-Connections 与 `layer_first` 布局**：数据集读取器自动识别 `layers.json` 中的 `hc_count`（如 Qwen4 的 4 路残差流 `[L, T, 4, 2048]`）、`hidden_layout: "layer_first"` 与 `expert_scores_dtype: "bfloat16"`，并支持通过 `aux_curr_hidden_layer` 融合当前 token 的连续多隐藏层。Qwen4 4 路 HC 正式与对比配置见 [configs/train_qwen4_hc4_phaseA_full.yaml](configs/train_qwen4_hc4_phaseA_full.yaml) 和 [configs/train_qwen4_hc4_phaseA_v2_4090.yaml](configs/train_qwen4_hc4_phaseA_v2_4090.yaml)。
+
 P1–P4 的 ResMLP256、四种两阶段反馈和阶梯版 Router Residual128 使用 BCE + 0.1 × Ranking + 0.1 × Top-8 等权 CE，学习率在第 6、12、18 轮结束后各减半。另一版 Router Residual128 和两个 P0 使用 cosine 与 BCE + 0.1 × Ranking。Router Residual64 使用同一 cosine 配方，Ranking 权重为 0.3。验证集 Decode Recall@8 决定 best 和逐模型早停，默认 patience 5、min_delta 0.0001。
 
 ## 组合损失

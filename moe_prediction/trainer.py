@@ -23,6 +23,11 @@ from .predictions import resolve_prediction, with_model_metadata
 from .run_info import write_run_meta
 
 
+def unwrap_model(model):
+    """Return the underlying nn.Module when wrapped by torch.compile."""
+    return getattr(model, '_orig_mod', model)
+
+
 @dataclass
 class Member:
     config: dict
@@ -43,7 +48,7 @@ class Member:
 
     def state_dict(self):
         return {
-            'model': self.model.state_dict(),
+            'model': unwrap_model(self.model).state_dict(),
             'optimizer': self.optimizer.state_dict(),
             'scheduler': self.scheduler.state_dict() if self.scheduler else None,
             'best': self.best,
@@ -51,7 +56,7 @@ class Member:
         }
 
     def restore(self, state):
-        self.model.load_state_dict(state['model'])
+        unwrap_model(self.model).load_state_dict(state['model'])
         self.optimizer.load_state_dict(state['optimizer'])
         if self.scheduler:
             self.scheduler.load_state_dict(state['scheduler'])
@@ -165,7 +170,7 @@ def resolve_amp_dtype(training):
 
 
 def weights_for_save(model, save_dtype):
-    state = model.state_dict()
+    state = unwrap_model(model).state_dict()
     if save_dtype is None:
         return state
     name = str(save_dtype).lower()
@@ -179,9 +184,10 @@ def weights_for_save(model, save_dtype):
 
 
 def model_size_summary(model):
-    total_params = sum(p.numel() for p in model.parameters())
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    buffer_params = sum(b.numel() for b in model.buffers())
+    raw = unwrap_model(model)
+    total_params = sum(p.numel() for p in raw.parameters())
+    trainable_params = sum(p.numel() for p in raw.parameters() if p.requires_grad)
+    buffer_params = sum(b.numel() for b in raw.buffers())
     all_params = total_params + buffer_params
     return {
         'trainable_params': trainable_params,
@@ -204,8 +210,38 @@ def resolve_eval_ks(training, top_k):
     return sorted(set(ks)), metric
 
 
+def resolve_compile_mode(training, device, multi_stream=False):
+    raw = training.get('compile', False)
+    if not raw or device.type != 'cuda' or not hasattr(torch, 'compile'):
+        return None
+    mode = str(training.get('compile_mode', 'default')) if isinstance(raw, bool) else str(raw)
+    if multi_stream and mode in ('reduce-overhead', 'max-autotune'):
+        # CUDA Graphs in reduce-overhead/max-autotune conflict with dynamic multi-stream overlap.
+        return 'default'
+    return mode
+
+
+def _step_member(member, batch, device, amp, amp_dtype, use_scaler, scaler):
+    member.optimizer.zero_grad(set_to_none=True)
+    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
+        loss = compute_loss(member.model(batch), batch, member.loss)
+    if use_scaler:
+        scaler.scale(loss).backward()
+        scaler.unscale_(member.optimizer)
+        torch.nn.utils.clip_grad_norm_(member.model.parameters(), member.config['training']['gradient_clip'])
+        scaler.step(member.optimizer)
+        scaler.update()
+    else:
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(member.model.parameters(), member.config['training']['gradient_clip'])
+        member.optimizer.step()
+    if member.schedule_by_step:
+        member.scheduler.step()
+    return loss.detach()
+
+
 def train_epoch(active, loader, sampler, progress, features, device, amp, checkpoint,
-                amp_dtype=torch.bfloat16, scaler=None):
+                amp_dtype=torch.bfloat16, scaler=None, multi_stream=False):
     training = next(iter(active.values())).config['training']
     sampler.epoch, sampler.start_index = progress.epoch, progress.samples
     totals = {name: torch.tensor((progress.totals or {}).get(name, 0.0), device=device, dtype=torch.float64)
@@ -218,6 +254,8 @@ def train_epoch(active, loader, sampler, progress, features, device, amp, checkp
     loader_wait = 0.0
     last_batch_end = started
     use_scaler = scaler is not None and scaler.is_enabled()
+    use_multi_stream = bool(multi_stream and device.type == 'cuda' and len(active) > 1 and not use_scaler)
+    streams = {name: torch.cuda.Stream(device=device) for name in active} if use_multi_stream else None
 
     for batch in loader:
         loader_wait += time.monotonic() - last_batch_end
@@ -225,23 +263,25 @@ def train_epoch(active, loader, sampler, progress, features, device, amp, checkp
         samples += batch['mask'].shape[0]
         tokens += count
         batch = features(to_device(batch, device))
-        for name, member in active.items():
-            member.optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
-                loss = compute_loss(member.model(batch), batch, member.loss)
-            if use_scaler:
-                scaler.scale(loss).backward()
-                scaler.unscale_(member.optimizer)
-                torch.nn.utils.clip_grad_norm_(member.model.parameters(), member.config['training']['gradient_clip'])
-                scaler.step(member.optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(member.model.parameters(), member.config['training']['gradient_clip'])
-                member.optimizer.step()
-            if member.schedule_by_step:
-                member.scheduler.step()
-            totals[name] += loss.detach() * count
+        if use_multi_stream:
+            main_stream = torch.cuda.current_stream(device)
+            ready = torch.cuda.Event()
+            ready.record(main_stream)
+            for name, member in active.items():
+                stream = streams[name]
+                stream.wait_event(ready)
+                for value in batch.values():
+                    if torch.is_tensor(value):
+                        value.record_stream(stream)
+                with torch.cuda.stream(stream):
+                    loss = _step_member(member, batch, device, amp, amp_dtype, False, None)
+                    totals[name] += loss * count
+            for stream in streams.values():
+                main_stream.wait_stream(stream)
+        else:
+            for name, member in active.items():
+                loss = _step_member(member, batch, device, amp, amp_dtype, use_scaler, scaler)
+                totals[name] += loss * count
 
         now = time.monotonic()
         if now - last_log >= training.get('log_interval_seconds', 60):
@@ -312,11 +352,14 @@ def run_models(configs, output, resume=None):
             num_experts=train_ds.num_experts,
             top_k=train_ds.top_k,
             num_model_layers=train_ds.num_layers,
+            hc_count=train_ds.hc_count,
         )
     eval_ks, selection_metric = resolve_eval_ks(training, train_ds.top_k)
     save_best_dtype = training.get('save_best_dtype')
     save_optimizer_in_best = bool(training.get('save_optimizer_in_best', False))
     max_params = training.get('max_params')
+    multi_stream = bool(training.get('multi_stream', False))
+    compile_mode = resolve_compile_mode(training, device, multi_stream=multi_stream)
 
     model_path = cfg.get('model_path', cfg['data'].get('model_path'))
     features = InputFeatures(prediction, model_path, router_history=cfg.get('router_history', False)).to(device)
@@ -335,13 +378,19 @@ def run_models(configs, output, resume=None):
             'num_experts': train_ds.num_experts,
             'top_k': train_ds.top_k,
             'hidden_size': train_ds.hidden_size,
+            'hc_count': train_ds.hc_count,
         },
         'eval_ks': eval_ks,
         'selection_metric': selection_metric,
         'save_best_dtype': save_best_dtype or 'float32',
+        'multi_stream': bool(multi_stream and device.type == 'cuda' and len(members) > 1 and not scaler.is_enabled()),
+        'compile_mode': compile_mode,
         'models': summaries,
     }), flush=True)
     progress = restore_progress(last_path if resume is True else resume, members, splits, device) if resume else Progress()
+    if compile_mode is not None:
+        for member in members.values():
+            member.model = torch.compile(member.model, mode=compile_mode)
     for member in members.values():
         member.directory.mkdir(exist_ok=True)
         (member.directory / 'config.yaml').write_text(yaml.safe_dump(member.config, sort_keys=False))
@@ -358,7 +407,7 @@ def run_models(configs, output, resume=None):
         epoch = progress.epoch + 1
         train_loss = train_epoch(
             active, loaders['train'], sampler, progress, features, device, amp, checkpoint,
-            amp_dtype=amp_dtype, scaler=scaler,
+            amp_dtype=amp_dtype, scaler=scaler, multi_stream=multi_stream,
         )
         validation = evaluate_split(active, loaders['val'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
         test = evaluate_split(active, loaders['test'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
@@ -405,7 +454,7 @@ def run_models(configs, output, resume=None):
 
     for member in members.values():
         best = torch.load(member.directory / 'best.pt', map_location='cpu', weights_only=False)
-        member.model.load_state_dict(best['model'])
+        unwrap_model(member.model).load_state_dict(best['model'])
     validation = evaluate_split(members, loaders['val'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
     test = evaluate_split(members, loaders['test'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
     results = {}

@@ -40,6 +40,29 @@ class DataTest(unittest.TestCase):
                 d = RoutingDataset(self.paths[:1], f'P{module}', scheme=scheme)
                 self.assertEqual(d[0]['hidden'][0,0].item(), slot)
                 self.assertEqual(d[0]['target_ids'].shape, (1,8,8))
+
+    def test_layer_first_hc4_with_bfloat16_scores(self):
+        path = self.paths[0]
+        layers_file = path / 'layers.json'
+        metadata = json.loads(layers_file.read_text())
+        metadata.update(hidden_layout='layer_first', hc_count=4, expert_scores_dtype='bfloat16')
+        layers_file.write_text(json.dumps(metadata))
+        hidden = torch.arange(1, 5).reshape(1, 1, 4, 1).expand(len(CAPTURE), 4, 4, 2048)
+        hidden.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tofile(path / 'hidden_states.bin')
+        scores_file = path / 'expert_scores.bin'
+        scores = torch.from_numpy(np.fromfile(scores_file, dtype=np.float32))
+        scores.to(torch.bfloat16).view(torch.uint16).numpy().tofile(scores_file)
+
+        history = RoutingDataset([path], 'P0', sequence_length=4)[0]
+        self.assertEqual(history['previous_logits'][:, 0].tolist(), [0, 1, 2, 3])
+        data = RoutingDataset([path], 'P1', sequence_length=4, return_teacher_logits=True)
+        batch = data[0]
+        self.assertEqual(data.hc_count, 4)
+        self.assertEqual(batch['hidden'].shape, (4, 8192))
+        self.assertEqual(batch['hidden'][0, ::2048].tolist(), [1, 2, 3, 4])
+        self.assertEqual(batch['teacher_logits'].dtype, torch.float32)
+        torch.testing.assert_close(batch['teacher_logits'], scores.reshape(4, 40, 256)[:, 8:16])
+
     def test_vectorized_batch_matches_individual(self):
         for module in ('P0', 'P1'):
             for seq in (1, 2, 3):

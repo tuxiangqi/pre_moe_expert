@@ -133,6 +133,7 @@ class StagedGRUHybrid(nn.Module):
         attn_heads=8,
         use_router_prior=False,
         dropout=0.1,
+        compact_stream_proj_dim=None,
     ):
         super().__init__()
         num_layers = getattr(prediction, 'num_target_layers', 8)
@@ -146,10 +147,23 @@ class StagedGRUHybrid(nn.Module):
         self.stage1_layers = stage1_layers
         self.num_experts = getattr(prediction, 'num_experts', 256)
         self.hidden_size = getattr(prediction, 'hidden_size', 2048)
+        self.hc_count = getattr(prediction, 'hc_count', 1)
+        self.is_p0_token_emb = bool(prediction.previous_token and prediction.token_embedding)
+        self.num_curr_ref_streams = self.hc_count * (1 + len(getattr(prediction, 'aux_curr_hidden_layers', ())))
         hidden_width = 2 * width
         base_width = prediction.input_width - prediction.extra_input_width
 
-        self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width, stream_width=self.hidden_size)
+        if compact_stream_proj_dim is not None:
+            from .chained_gru import HC4StreamGatedEncoder
+            self.encoder = HC4StreamGatedEncoder(
+                base_width,
+                prediction.extra_input_width,
+                width,
+                stream_width=self.hidden_size,
+                stream_proj_dim=compact_stream_proj_dim,
+            )
+        else:
+            self.encoder = DualNormGatedEncoder(base_width, prediction.extra_input_width, width, stream_width=self.hidden_size)
         self.temporal = CausalGRUResidual(width, num_layers=gru_layers, dropout=dropout)
         self.attn = CausalSelfAttentionResidual(width, num_heads=attn_heads, dropout=dropout) if use_attn else None
         self.blocks = nn.ModuleList(
@@ -168,6 +182,7 @@ class StagedGRUHybrid(nn.Module):
                 num_layers,
                 num_experts=self.num_experts,
                 hidden_size=self.hidden_size,
+                num_ref_streams=1 if self.is_p0_token_emb else self.num_curr_ref_streams,
             )
             if use_router_prior
             else None
@@ -187,7 +202,11 @@ class StagedGRUHybrid(nn.Module):
         stage2 = self.head2(z2).reshape(-1, self.num_layers - self.stage1_layers, self.num_experts)
         out = torch.cat((stage1, stage2), dim=1).reshape(*hidden.shape[:-1], self.num_layers, self.num_experts)
         if self.router_prior is not None:
-            out = out + self.router_prior(hidden[..., :self.hidden_size])
+            if self.is_p0_token_emb:
+                emb_offset = self.hc_count * self.hidden_size
+                out = out + self.router_prior(hidden[..., emb_offset:emb_offset + self.hidden_size])
+            else:
+                out = out + self.router_prior(hidden[..., :self.num_curr_ref_streams * self.hidden_size])
         return out
 
 
@@ -226,6 +245,7 @@ def build_staged_gru(
     attn_heads=8,
     use_router_prior=False,
     dropout=0.1,
+    compact_stream_proj_dim=None,
 ):
     return StagedGRUHybrid(
         prediction,
@@ -237,6 +257,7 @@ def build_staged_gru(
         attn_heads=attn_heads,
         use_router_prior=use_router_prior,
         dropout=dropout,
+        compact_stream_proj_dim=compact_stream_proj_dim,
     )
 
 
@@ -289,3 +310,25 @@ staged_gru2_attn_w640_prior = partial(
     use_router_prior=True,
 )
 preln_depth_gru = partial(build_preln_depth_gru, width=304, depth=6, gru_layers=1)
+
+# 4-stream Hyper-Connection staged GRU + Attention variants (<= 6.60M total parameters).
+hc4_staged_gru_attn_w288_prior = partial(
+    build_staged_gru,
+    width=288,
+    backbone_blocks=2,
+    gru_layers=1,
+    use_attn=True,
+    attn_heads=8,
+    use_router_prior=True,
+    compact_stream_proj_dim=128,
+)
+hc4_staged_gru_attn_w336 = partial(
+    build_staged_gru,
+    width=336,
+    backbone_blocks=2,
+    gru_layers=1,
+    use_attn=True,
+    attn_heads=8,
+    use_router_prior=False,
+    compact_stream_proj_dim=128,
+)

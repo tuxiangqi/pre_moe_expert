@@ -29,9 +29,10 @@ def load_routers(model_path, target_start, num_layers=8):
 class FrozenRouterPrior(nn.Module):
     """Scaled first-order router logits from RMS-normalized hidden state and frozen gate weights."""
 
-    def __init__(self, model_path, target_start, num_layers, num_experts=256, hidden_size=2048):
+    def __init__(self, model_path, target_start, num_layers, num_experts=256, hidden_size=2048, num_ref_streams=1):
         super().__init__()
         self.num_layers = num_layers
+        self.num_ref_streams = int(num_ref_streams)
         if model_path and (Path(model_path) / 'model.safetensors.index.json').is_file():
             routers = load_routers(model_path, target_start, num_layers)
         else:
@@ -39,8 +40,24 @@ class FrozenRouterPrior(nn.Module):
         self.num_experts = routers.shape[1]
         self.register_buffer('routers', routers)
         self.scale = nn.Parameter(torch.full((num_layers, 1), 0.25))
+        if self.num_ref_streams > 1:
+            self.stream_weights = nn.Parameter(
+                torch.full((num_layers, self.num_ref_streams), 1.0 / self.num_ref_streams)
+            )
+        else:
+            self.stream_weights = None
 
     def forward(self, ref_hidden):
+        if self.stream_weights is not None:
+            # ref_hidden: [..., num_ref_streams * hidden_size]
+            lead_shape = ref_hidden.shape[:-1]
+            x = ref_hidden.float().reshape(*lead_shape, self.num_ref_streams, self.routers.shape[-1])
+            x_rms = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            # Mix streams per target layer: [..., num_layers, hidden_size]
+            mixed = torch.einsum('...sd,ls->...ld', x_rms, self.stream_weights.float())
+            rms = mixed * torch.rsqrt(mixed.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            logits = torch.einsum('...ld,led->...le', rms.to(self.routers.dtype), self.routers)
+            return (logits * self.scale).to(ref_hidden.dtype)
         x = ref_hidden.float()
         rms = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
         logits = F.linear(rms.to(self.routers.dtype), self.routers.flatten(0, 1))

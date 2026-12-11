@@ -173,6 +173,65 @@ class CrossLayerPredictionTest(unittest.TestCase):
                         if model.curr_project is not None:
                             self.assertGreater(model.curr_project.weight.grad.abs().sum().item(), 0)
 
+    def test_aux_curr_hidden_layer_and_dual_hc_config(self):
+        root = Path(__file__).resolve().parents[1]
+        with self.assertRaises(ValueError):
+            resolve_prediction({'target_start': 16, 'num_target_layers': 4, 'hidden_layer': 14, 'aux_curr_hidden_layer': 15})
+        with tempfile.TemporaryDirectory() as tmp:
+            req = _make_dummy_request(Path(tmp))
+            cfgs = training_configs(root / 'configs' / 'train_qwen4_stride4_dual_hc.yaml', prediction='P6')
+            first = next(iter(cfgs.values()))
+            pred = resolve_prediction(first['prediction'])
+            self.assertEqual(pred.aux_curr_hidden_layers, (21,))
+            self.assertEqual(pred.base_hidden_streams, 2)
+            ds = RoutingDataset([req], 'P6', sequence_length=4, prediction=pred)
+            sample = ds[0]
+            self.assertEqual(sample['hidden'].shape, (4, 4096))
+            # Current-token aux hidden must NOT be zeroed at token 0 (unlike aux_prev_hidden_layer).
+            self.assertTrue((sample['hidden'][0, 2048:] != 0).any())
+            loader = DataLoader(ds, batch_size=2, collate_fn=collate)
+            features = InputFeatures(None, None, router_history=True)
+            for name, cfg in cfgs.items():
+                model = RouterHistoryPredictor(cfg['model'], pred, '')
+                raw = next(iter(loader))
+                batch = features(raw)
+                out = model(batch)
+                self.assertEqual(out.shape, (raw['hidden'].shape[0], raw['hidden'].shape[1], 4, 256))
+                trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+                buffers = sum(b.numel() for b in model.buffers())
+                self.assertLessEqual(
+                    trainable + buffers,
+                    6_600_000,
+                    f'P6:{name} exceeded 6.6M cap ({trainable + buffers:,})',
+                )
+                loss = compute_loss(out, batch, cfg['loss'])
+                loss.backward()
+                if getattr(model.backbone, 'router_prior', None) is not None:
+                    self.assertIsNotNone(model.backbone.router_prior.stream_weights.grad)
+
+    def test_layer_first_layout_matches_token_first_bit_for_bit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            req_tf = _make_dummy_request(Path(tmp) / 'tf')
+            req_lf = _make_dummy_request(Path(tmp) / 'lf')
+            # Populate distinct finite bf16 values per (t, l, d) and transpose req_lf to layer_first.
+            orig = torch.randn((12, 40, 2048), generator=torch.Generator().manual_seed(123)).bfloat16().view(torch.uint16).numpy()
+            orig.tofile(req_tf / 'hidden_states.bin')
+            np.ascontiguousarray(orig.transpose(1, 0, 2)).tofile(req_lf / 'hidden_states.bin')
+            layers = json.loads((req_lf / 'layers.json').read_text())
+            layers['hidden_layout'] = 'layer_first'
+            (req_lf / 'layers.json').write_text(json.dumps(layers))
+
+            for spec in (
+                {'target_start': 0, 'num_target_layers': 4, 'hidden_layer': 39, 'previous_token': True},
+                {'target_start': 4, 'num_target_layers': 4, 'hidden_layer': 2, 'aux_prev_hidden_layer': 39},
+                {'target_start': 24, 'num_target_layers': 4, 'hidden_layer': 22, 'aux_curr_hidden_layer': 21},
+            ):
+                pred = resolve_prediction(spec)
+                ds_tf = RoutingDataset([req_tf], 'test', sequence_length=4, prediction=pred)
+                ds_lf = RoutingDataset([req_lf], 'test', sequence_length=4, prediction=pred)
+                for idx in range(len(ds_tf)):
+                    self.assertTrue(torch.equal(ds_tf[idx]['hidden'], ds_lf[idx]['hidden']))
+
 
 if __name__ == '__main__':
     unittest.main()
