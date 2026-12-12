@@ -43,6 +43,8 @@ def comparable_configs(configs):
         for key in ('max_requests_per_split', 'max_tokens_per_request'):
             if data.get(key) is None:
                 data.pop(key, None)
+        for key in ('num_workers', 'prefetch_factor'):
+            data.pop(key, None)
         training = dict(config['training'])
         if training['scheduler'] != 'multistep':
             training.pop('lr_milestones', None)
