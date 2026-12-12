@@ -315,9 +315,9 @@ def record_epoch(member, record):
     temporary.replace(path)
 
 
-def evaluate_split(members, loader, device, amp, features, eval_ks=(8,), amp_dtype=torch.bfloat16):
+def evaluate_split(members, loader, device, amp, features, eval_ks=(8,), eval_thresholds=(), amp_dtype=torch.bfloat16):
     return evaluate_many({name: (member.model, member.loss) for name, member in members.items()},
-                         loader, device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
+                         loader, device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
 
 
 def run_models(configs, output, resume=None):
@@ -328,7 +328,7 @@ def run_models(configs, output, resume=None):
         if any(config.get(key) != cfg.get(key) for key in inputs):
             raise ValueError(f'{name}: grouped models must share the same input and data settings')
         shared = ('batch_size', 'bf16', 'amp_dtype', 'epochs', 'shuffle_block_size',
-                  'log_interval_seconds', 'checkpoint_interval_seconds', 'eval_ks', 'selection_metric')
+                  'log_interval_seconds', 'checkpoint_interval_seconds', 'eval_ks', 'eval_thresholds', 'selection_metric')
         if any(config['training'].get(key) != training.get(key) for key in shared):
             raise ValueError(f'{name}: grouped models must share the same batching and epoch settings')
     module = cfg['prediction']['module']
@@ -361,6 +361,7 @@ def run_models(configs, output, resume=None):
             max_draft_len=(spec_verify.max_draft_len if spec_verify is not None else 0),
         )
     eval_ks, selection_metric = resolve_eval_ks(training, train_ds.top_k)
+    eval_thresholds = tuple(float(t) for t in (training.get('eval_thresholds') or ()))
     save_best_dtype = training.get('save_best_dtype')
     save_optimizer_in_best = bool(training.get('save_optimizer_in_best', False))
     max_params = training.get('max_params')
@@ -425,8 +426,8 @@ def run_models(configs, output, resume=None):
             active, loaders['train'], sampler, progress, features, device, amp, checkpoint,
             amp_dtype=amp_dtype, scaler=scaler, multi_stream=multi_stream,
         )
-        validation = evaluate_split(active, loaders['val'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
-        test = evaluate_split(active, loaders['test'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
+        validation = evaluate_split(active, loaders['val'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
+        test = evaluate_split(active, loaders['test'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
         for name, member in active.items():
             if selection_metric not in validation[name]['decode']:
                 raise ValueError(f'Selection metric {selection_metric!r} missing from validation decode metrics')
@@ -478,8 +479,8 @@ def run_models(configs, output, resume=None):
     for member in members.values():
         best = torch.load(member.directory / 'best.pt', map_location='cpu', weights_only=False)
         unwrap_model(member.model).load_state_dict(best['model'])
-    validation = evaluate_split(members, loaders['val'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
-    test = evaluate_split(members, loaders['test'], device, amp, features, eval_ks=eval_ks, amp_dtype=amp_dtype)
+    validation = evaluate_split(members, loaders['val'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
+    test = evaluate_split(members, loaders['test'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
     results = {}
     for name, member in members.items():
         result = {'validation': validation[name], 'test': test[name]}
