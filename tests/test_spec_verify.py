@@ -118,3 +118,50 @@ def test_evaluate_many_reports_by_draft_len():
     assert m_res['by_draft_len']['2']['decode']['tokens'] == 8
     assert m_res['by_draft_len']['3']['decode']['tokens'] == 12
     assert m_res['decode']['tokens'] == 24
+
+
+def test_union_recall_exact_math():
+    """Verify union Recall@K matches |U P_i^(K) cap U G_i| / |U G_i| across active slots."""
+    class FixedLogitsModel(nn.Module):
+        def __init__(self, logits):
+            super().__init__()
+            self.logits = logits
+
+        def forward(self, batch):
+            return self.logits.to(batch['hidden'].device)
+
+    # 1 window, K=2 slots, 1 layer, 8 experts, top_k=2
+    # Slot 0: true={0, 1}, pred top-2={0, 2} -> per-token hit = 1/2
+    # Slot 1: true={2, 3}, pred top-2={1, 4} -> per-token hit = 0/2
+    # L=1: union_recall@2 == per_token_recall@2 == 1/2 = 0.5
+    # L=2: P_union={0,1,2,4} (size 4), G_union={0,1,2,3} (size 4), hits={0,1,2} (size 3) -> union_recall@2 = 3/4 = 0.75
+    logits = torch.full((1, 2, 1, 8), -10.0)
+    logits[0, 0, 0, [0, 2]] = 5.0
+    logits[0, 1, 0, [1, 4]] = 5.0
+    target_ids = torch.tensor([[[[0, 1]], [[2, 3]]]], dtype=torch.long)
+    raw = {
+        'hidden': torch.zeros(1, 2, 32),
+        'target_ids': target_ids,
+        'phase': torch.ones(1, 2, dtype=torch.long),
+        'mask': torch.ones(1, 2, dtype=torch.bool),
+    }
+    pred = Prediction(
+        target_start=0, num_target_layers=1, hidden_layer=0,
+        hidden_size=32, num_experts=8, top_k=2, num_model_layers=4, hc_count=1, max_draft_len=2,
+    )
+    spec = SpecVerifyConfig(max_draft_len=2, length_probs=(0.5, 0.5))
+    feat = InputFeatures(pred, model_path=None, router_history=False, spec_verify=spec)
+    model = FixedLogitsModel(logits)
+    res = evaluate_many({'m': (model, {'terms': {'bce': {'weight': 1.0}}})}, [raw], torch.device('cpu'), amp=False, features=feat, eval_ks=(2, 4))['m']
+
+    l1 = res['by_draft_len']['1']['decode']
+    l2 = res['by_draft_len']['2']['decode']
+    assert abs(l1['recall_at_2'] - 0.5) < 1e-6
+    assert abs(l1['union_recall_at_2'] - 0.5) < 1e-6
+    assert abs(l1['avg_true_union_size'] - 2.0) < 1e-6
+    assert abs(l1['avg_pred_union_size_at_2'] - 2.0) < 1e-6
+
+    assert abs(l2['recall_at_2'] - 0.25) < 1e-6
+    assert abs(l2['union_recall_at_2'] - 0.75) < 1e-6
+    assert abs(l2['avg_true_union_size'] - 4.0) < 1e-6
+    assert abs(l2['avg_pred_union_size_at_2'] - 4.0) < 1e-6

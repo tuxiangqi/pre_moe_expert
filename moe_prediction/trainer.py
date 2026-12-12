@@ -471,6 +471,12 @@ def run_models(configs, output, resume=None):
                     for dl, v in validation[name]['by_draft_len'].items()
                     if v['decode'].get(selection_metric) is not None
                 }
+                union_key = selection_metric if selection_metric.startswith('union_') else f'union_{selection_metric}'
+                epoch_log['val_decode_union_by_len'] = {
+                    dl: round(v['decode'][union_key], 5)
+                    for dl, v in validation[name]['by_draft_len'].items()
+                    if v['decode'].get(union_key) is not None
+                }
             print(json.dumps(epoch_log), flush=True)
         progress = Progress(epoch=epoch)
         checkpoint(progress)
