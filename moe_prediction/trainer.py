@@ -1,7 +1,9 @@
 """Train independent predictors against one shared input stream."""
+import gc
 import json
 import math
 import random
+import signal
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +29,78 @@ from .spec_verify import resolve_spec_verify_config
 def unwrap_model(model):
     """Return the underlying nn.Module when wrapped by torch.compile."""
     return getattr(model, '_orig_mod', model)
+
+
+class _GracefulStopRequested(Exception):
+    """Internal control-flow signal raised when graceful shutdown is triggered."""
+
+
+class GracefulStop:
+    """Coordinate clean shutdown on SIGTERM/SIGUSR1 or a STOP sentinel file."""
+
+    def __init__(self, stop_paths=(), check_interval_seconds=5.0, install_signals=True):
+        self.stop_paths = tuple(Path(p) for p in stop_paths)
+        self.check_interval_seconds = float(check_interval_seconds)
+        self.requested = False
+        self.reason = None
+        self._last_file_check = 0.0
+        self._prev_handlers = {}
+        if install_signals:
+            for sig in (signal.SIGTERM, signal.SIGUSR1):
+                try:
+                    self._prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, self._handle_signal)
+                except (ValueError, OSError):
+                    pass
+
+    def _handle_signal(self, signum, _frame):
+        if not self.requested:
+            self.requested = True
+            try:
+                name = signal.Signals(signum).name
+            except ValueError:
+                name = str(signum)
+            self.reason = f'signal:{name}'
+
+    def should_stop(self, force_file_check=False):
+        if self.requested:
+            return True
+        if not self.stop_paths:
+            return False
+        now = time.monotonic()
+        if not force_file_check and (now - self._last_file_check) < self.check_interval_seconds:
+            return False
+        self._last_file_check = now
+        for path in self.stop_paths:
+            if path.exists():
+                self.requested = True
+                self.reason = f'file:{path}'
+                return True
+        return False
+
+    def restore(self):
+        for sig, prev in self._prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        self._prev_handlers.clear()
+
+
+def _shutdown_loaders(loaders):
+    """Explicitly shut down persistent DataLoader worker pools to avoid Lustre D-state hangs."""
+    for loader in (loaders or {}).values():
+        iterator = getattr(loader, '_iterator', None)
+        if iterator is not None and hasattr(iterator, '_shutdown_workers'):
+            try:
+                iterator._shutdown_workers()
+            except Exception:
+                pass
+            try:
+                loader._iterator = None
+            except Exception:
+                pass
+    gc.collect()
 
 
 @dataclass
@@ -242,7 +316,7 @@ def _step_member(member, batch, device, amp, amp_dtype, use_scaler, scaler):
 
 
 def train_epoch(active, loader, sampler, progress, features, device, amp, checkpoint,
-                amp_dtype=torch.bfloat16, scaler=None, multi_stream=False):
+                amp_dtype=torch.bfloat16, scaler=None, multi_stream=False, stop=None):
     training = next(iter(active.values())).config['training']
     sampler.epoch, sampler.start_index = progress.epoch, progress.samples
     totals = {name: torch.tensor((progress.totals or {}).get(name, 0.0), device=device, dtype=torch.float64)
@@ -259,6 +333,13 @@ def train_epoch(active, loader, sampler, progress, features, device, amp, checkp
     streams = {name: torch.cuda.Stream(device=device) for name in active} if use_multi_stream else None
 
     for batch in loader:
+        if stop is not None and stop.should_stop():
+            checkpoint(Progress(progress.epoch, samples, tokens, {name: total.item() for name, total in totals.items()}))
+            print(json.dumps({
+                'event': 'graceful_stop', 'reason': stop.reason,
+                'epoch': progress.epoch + 1, 'samples': samples, 'tokens': tokens,
+            }), flush=True)
+            raise _GracefulStopRequested(stop.reason)
         loader_wait += time.monotonic() - last_batch_end
         samples += batch['mask'].shape[0]
         batch = features(to_device(batch, device))
@@ -301,6 +382,13 @@ def train_epoch(active, loader, sampler, progress, features, device, amp, checkp
         if interval and now - last_checkpoint >= interval:
             checkpoint(Progress(progress.epoch, samples, tokens, {name: total.item() for name, total in totals.items()}))
             last_checkpoint = time.monotonic()
+        if stop is not None and stop.should_stop():
+            checkpoint(Progress(progress.epoch, samples, tokens, {name: total.item() for name, total in totals.items()}))
+            print(json.dumps({
+                'event': 'graceful_stop', 'reason': stop.reason,
+                'epoch': progress.epoch + 1, 'samples': samples, 'tokens': tokens,
+            }), flush=True)
+            raise _GracefulStopRequested(stop.reason)
         last_batch_end = time.monotonic()
 
     return {name: (total / tokens).item() for name, total in totals.items()}
@@ -417,78 +505,100 @@ def run_models(configs, output, resume=None):
     def checkpoint(state):
         save_progress(last_path, members, splits, state, device)
 
-    while progress.epoch < training['epochs']:
-        active = {name: member for name, member in members.items() if not member.early.stopped}
-        if not active:
-            break
-        epoch = progress.epoch + 1
-        train_loss = train_epoch(
-            active, loaders['train'], sampler, progress, features, device, amp, checkpoint,
-            amp_dtype=amp_dtype, scaler=scaler, multi_stream=multi_stream,
-        )
-        validation = evaluate_split(active, loaders['val'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
-        test = evaluate_split(active, loaders['test'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
-        for name, member in active.items():
-            if selection_metric not in validation[name]['decode']:
-                raise ValueError(f'Selection metric {selection_metric!r} missing from validation decode metrics')
-            score = validation[name]['decode'][selection_metric]
-            if score is None:
-                raise ValueError('Validation has no decode tokens')
-            improved = score > member.best
-            if improved:
-                member.best = score
-            member.early.update(score)
-            record = {
-                'epoch': epoch, 'train_loss': train_loss[name],
-                'lr': member.optimizer.param_groups[0]['lr'],
-                'batch_size': training['batch_size'],
-                'validation': validation[name], 'test': test[name],
-                f'best_validation_decode_{selection_metric}': member.best,
-                'early_stopping': member.early.state_dict(),
-            }
-            if selection_metric != 'recall_at_8':
-                record['best_validation_decode_metric'] = member.best
-            if member.scheduler and not member.schedule_by_step:
-                member.scheduler.step()
-            if improved:
-                best_payload = (
-                    {**member.state_dict(), 'model': weights_for_save(member.model, save_best_dtype)}
-                    if save_optimizer_in_best
-                    else {'model': weights_for_save(member.model, save_best_dtype), 'best': member.best}
-                )
-                best_payload.update({'config': member.config, 'epoch': epoch})
-                save_checkpoint(member.directory / 'best.pt', best_payload)
-            record_epoch(member, record)
-            # Full per-layer results live in metrics.jsonl.
-            epoch_log = {
-                'event': 'epoch_end', 'model': name, 'epoch': epoch, 'train_loss': record['train_loss'],
-                f'val_decode_{selection_metric}': score,
-                f'test_decode_{selection_metric}': test[name]['decode'][selection_metric],
-                'early_stopped': member.early.stopped,
-            }
-            if 'by_draft_len' in validation[name]:
-                epoch_log['val_decode_by_len'] = {
-                    dl: round(v['decode'][selection_metric], 5)
-                    for dl, v in validation[name]['by_draft_len'].items()
-                    if v['decode'].get(selection_metric) is not None
+    stop = GracefulStop(stop_paths=(out / 'STOP', out.parent / 'STOP'))
+    stopped_early = False
+    try:
+        while progress.epoch < training['epochs']:
+            if stop.should_stop(force_file_check=True):
+                print(json.dumps({
+                    'event': 'graceful_stop', 'reason': stop.reason,
+                    'epoch': progress.epoch, 'samples': progress.samples, 'tokens': progress.tokens,
+                }), flush=True)
+                stopped_early = True
+                break
+            active = {name: member for name, member in members.items() if not member.early.stopped}
+            if not active:
+                break
+            epoch = progress.epoch + 1
+            train_loss = train_epoch(
+                active, loaders['train'], sampler, progress, features, device, amp, checkpoint,
+                amp_dtype=amp_dtype, scaler=scaler, multi_stream=multi_stream, stop=stop,
+            )
+            validation = evaluate_split(active, loaders['val'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
+            test = evaluate_split(active, loaders['test'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
+            for name, member in active.items():
+                if selection_metric not in validation[name]['decode']:
+                    raise ValueError(f'Selection metric {selection_metric!r} missing from validation decode metrics')
+                score = validation[name]['decode'][selection_metric]
+                if score is None:
+                    raise ValueError('Validation has no decode tokens')
+                improved = score > member.best
+                if improved:
+                    member.best = score
+                member.early.update(score)
+                record = {
+                    'epoch': epoch, 'train_loss': train_loss[name],
+                    'lr': member.optimizer.param_groups[0]['lr'],
+                    'batch_size': training['batch_size'],
+                    'validation': validation[name], 'test': test[name],
+                    f'best_validation_decode_{selection_metric}': member.best,
+                    'early_stopping': member.early.state_dict(),
                 }
-            print(json.dumps(epoch_log), flush=True)
-        progress = Progress(epoch=epoch)
-        checkpoint(progress)
+                if selection_metric != 'recall_at_8':
+                    record['best_validation_decode_metric'] = member.best
+                if member.scheduler and not member.schedule_by_step:
+                    member.scheduler.step()
+                if improved:
+                    best_payload = (
+                        {**member.state_dict(), 'model': weights_for_save(member.model, save_best_dtype)}
+                        if save_optimizer_in_best
+                        else {'model': weights_for_save(member.model, save_best_dtype), 'best': member.best}
+                    )
+                    best_payload.update({'config': member.config, 'epoch': epoch})
+                    save_checkpoint(member.directory / 'best.pt', best_payload)
+                record_epoch(member, record)
+                # Full per-layer results live in metrics.jsonl.
+                epoch_log = {
+                    'event': 'epoch_end', 'model': name, 'epoch': epoch, 'train_loss': record['train_loss'],
+                    f'val_decode_{selection_metric}': score,
+                    f'test_decode_{selection_metric}': test[name]['decode'][selection_metric],
+                    'early_stopped': member.early.stopped,
+                }
+                if 'by_draft_len' in validation[name]:
+                    epoch_log['val_decode_by_len'] = {
+                        dl: round(v['decode'][selection_metric], 5)
+                        for dl, v in validation[name]['by_draft_len'].items()
+                        if v['decode'].get(selection_metric) is not None
+                    }
+                print(json.dumps(epoch_log), flush=True)
+            progress = Progress(epoch=epoch)
+            checkpoint(progress)
+    except _GracefulStopRequested:
+        stopped_early = True
+    finally:
+        stop.restore()
+        if stopped_early:
+            _shutdown_loaders(loaders)
 
-    for member in members.values():
-        best = torch.load(member.directory / 'best.pt', map_location='cpu', weights_only=False)
-        unwrap_model(member.model).load_state_dict(best['model'])
-    validation = evaluate_split(members, loaders['val'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
-    test = evaluate_split(members, loaders['test'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
-    results = {}
-    for name, member in members.items():
-        result = {'validation': validation[name], 'test': test[name]}
-        (member.directory / 'results.json').write_text(json.dumps(result, indent=2))
-        results[name] = result
-    if grouped:
-        (out / 'summary.json').write_text(json.dumps(results, indent=2))
-    return results
+    if stopped_early:
+        return {}
+
+    try:
+        for member in members.values():
+            best = torch.load(member.directory / 'best.pt', map_location='cpu', weights_only=False)
+            unwrap_model(member.model).load_state_dict(best['model'])
+        validation = evaluate_split(members, loaders['val'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
+        test = evaluate_split(members, loaders['test'], device, amp, features, eval_ks=eval_ks, eval_thresholds=eval_thresholds, amp_dtype=amp_dtype)
+        results = {}
+        for name, member in members.items():
+            result = {'validation': validation[name], 'test': test[name]}
+            (member.directory / 'results.json').write_text(json.dumps(result, indent=2))
+            results[name] = result
+        if grouped:
+            (out / 'summary.json').write_text(json.dumps(results, indent=2))
+        return results
+    finally:
+        _shutdown_loaders(loaders)
 
 
 def run(cfg, output, resume=None):

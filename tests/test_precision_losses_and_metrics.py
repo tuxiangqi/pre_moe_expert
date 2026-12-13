@@ -1,5 +1,8 @@
-"""Unit tests for precision/ranking/Top-M KL losses and NDCG/threshold metrics."""
+"""Unit tests for precision/ranking/Top-M KL losses, NDCG/threshold metrics, and graceful stop."""
+import signal
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 
@@ -12,6 +15,7 @@ from moe_prediction.loss import (
     topk_kl,
     weighted_ranking,
 )
+from moe_prediction.trainer import GracefulStop, _shutdown_loaders
 
 
 class PrecisionLossAndMetricsTest(unittest.TestCase):
@@ -128,6 +132,43 @@ class PrecisionLossAndMetricsTest(unittest.TestCase):
         self.assertAlmostEqual(dec['precision_at_p50'], 1.0, places=5)
         self.assertAlmostEqual(dec['recall_at_p70'], 1.0, places=5)
         self.assertAlmostEqual(dec['avg_selected_at_p70'], 8.0, places=5)
+
+    def test_graceful_stop_file_and_signal_and_loader_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stop_file = Path(tmp) / 'STOP'
+            stop = GracefulStop(stop_paths=(stop_file,), check_interval_seconds=0.0, install_signals=True)
+            try:
+                self.assertFalse(stop.should_stop())
+                stop_file.write_text('stop\n')
+                self.assertTrue(stop.should_stop())
+                self.assertIn('file:', stop.reason)
+            finally:
+                stop.restore()
+
+            stop2 = GracefulStop(stop_paths=(), install_signals=True)
+            try:
+                stop2._handle_signal(signal.SIGUSR1, None)
+                self.assertTrue(stop2.should_stop())
+                self.assertEqual(stop2.reason, 'signal:SIGUSR1')
+            finally:
+                stop2.restore()
+
+        class DummyIterator:
+            def __init__(self):
+                self.closed = False
+
+            def _shutdown_workers(self):
+                self.closed = True
+
+        class DummyLoader:
+            def __init__(self):
+                self._iterator = DummyIterator()
+
+        loader = DummyLoader()
+        it = loader._iterator
+        _shutdown_loaders({'train': loader})
+        self.assertTrue(it.closed)
+        self.assertIsNone(loader._iterator)
 
 
 if __name__ == '__main__':

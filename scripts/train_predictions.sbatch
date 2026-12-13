@@ -7,6 +7,7 @@
 #SBATCH --cpus-per-task=32
 #SBATCH --mem=1024G
 #SBATCH --time=3-00:00:00
+#SBATCH --signal=B:USR1@90
 #SBATCH --output=runs/slurm/moe-train-multi-%j.out
 #SBATCH --error=runs/slurm/moe-train-multi-%j.err
 set -euo pipefail
@@ -43,6 +44,19 @@ write_group_run_meta "$output" "${predictions[@]}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export NUMPY_MADVISE_HUGEPAGE="${NUMPY_MADVISE_HUGEPAGE:-0}"
 pids=()
+stopping=0
+forward_stop() {
+    local sig="$1"
+    if (( stopping == 0 )); then
+        stopping=1
+        printf 'Received %s; forwarding SIGTERM to %d worker(s) for graceful shutdown...\n' "$sig" "${#pids[@]}"
+        for pid in "${pids[@]}"; do
+            kill -TERM "$pid" 2>/dev/null || true
+        done
+    fi
+}
+trap 'forward_stop SIGTERM' TERM
+trap 'forward_stop SIGUSR1' USR1
 for index in "${!predictions[@]}"; do
     prediction=${predictions[index]}
     gpu=${gpus[index]}
@@ -57,10 +71,18 @@ done
 
 failed=0
 for index in "${!pids[@]}"; do
-    if wait "${pids[index]}"; then
+    while true; do
+        status=0
+        wait "${pids[index]}" || status=$?
+        if (( status == 143 || status == 138 )) && kill -0 "${pids[index]}" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+    if (( status == 0 )); then
         printf '%s completed\n' "${predictions[index]}"
     else
-        printf '%s exited with status %s\n' "${predictions[index]}" "$?" >&2
+        printf '%s exited with status %s\n' "${predictions[index]}" "$status" >&2
         failed=1
     fi
 done
