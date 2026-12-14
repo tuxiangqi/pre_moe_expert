@@ -1,0 +1,137 @@
+base: training.yaml
+includes:
+  data: data.yaml
+  losses: losses.yaml
+model_path: /cognitive_comp/tuxiangqi/models/Qwen4-35B-A3B
+router_history: true
+
+# Speculative decoding verification (3 draft tokens + 1 original token = K=4 window).
+# Globally shared collision-free masks across all 5 modules (P0, C1_P1..C1_P4):
+#   - token_mask_id: 248063 (<|fim_pad|> in Qwen4-35B-A3B)
+#   - hidden_mask_seed: 20261211 (deterministic Rademacher {-1, +1} per HC4 stream)
+#   - router_mask_value: -1.0 (strictly negative, disjoint from real >=0 router weights)
+spec_verify:
+  enabled: true
+  max_draft_len: 4
+  length_probs: [0.25, 0.25, 0.25, 0.25]
+  token_mask_id: 248063
+  hidden_mask_seed: 20261211
+  router_mask_value: -1.0
+
+data:
+  root: /cognitive_comp/tuxiangqi/datas/moe_qwen4_500x5_hc4_phaseA
+  sequence_length: 60
+  num_workers: 6
+  prefetch_factor: 4
+
+_spec_k4_training: &spec_k4_training
+  batch_size: 256
+  shuffle_block_size: 4096
+  learning_rate: 0.00035
+  weight_decay: 0.01
+  epochs: 35
+  optimizer: adamw
+  scheduler: cosine_steps
+  bf16: true
+  multi_stream: true
+  compile: true
+  save_best_dtype: bfloat16
+  gradient_clip: 1.0
+  log_interval_seconds: 60
+  checkpoint_interval_seconds: 300
+  eval_ks: [4, 8, 10]
+  eval_thresholds: [0.4, 0.5, 0.6, 0.7]
+  selection_metric: union_recall_at_8
+  early_stopping:
+    enabled: true
+    patience: 6
+    min_delta: 0.0001
+  min_lr: 2.0e-05
+  decay_steps: 225000
+
+# 1) Precision-First Focal BCE + Router-Weight Weighted Ranking (zero expert_scores.bin I/O)
+_prec_rank_loss: &prec_rank_loss
+  decode_weight: 8.0
+  terms:
+    precision_focal_bce:
+      weight: 1.0
+      fp_weight: 4.0
+      gamma_fp: 2.0
+    weighted_ranking:
+      weight: 0.3
+      negatives: 16
+      margin: 0.5
+      intra_pos_weight: 0.5
+      intra_margin: 0.15
+    boundary_ranking:
+      weight: 0.15
+      margin: 0.12
+
+# 2) Pure Calibrated BCE + Router-Weight Weighted Ranking (best threshold calibration)
+_calib_rank_loss: &calib_rank_loss
+  decode_weight: 8.0
+  terms:
+    bce:
+      weight: 1.0
+      positive_weight: 1.0
+      negative_weight: 1.0
+    weighted_ranking:
+      weight: 0.35
+      negatives: 16
+      margin: 0.5
+      intra_pos_weight: 0.5
+      intra_margin: 0.15
+    boundary_ranking:
+      weight: 0.15
+      margin: 0.12
+
+# 3 proven winning models per module (no expert_scores.bin I/O, multi_stream + compile)
+_p0_k4_models: &p0_k4_models
+  spec4_p0_v2_w352_calib_rank:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w352_v2
+    loss: *calib_rank_loss
+  spec4_p0_v2_w352_prec_rank:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w352_v2
+    loss: *prec_rank_loss
+  spec4_p0_w256_prior_calib_rank:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w256_prior
+    loss: *calib_rank_loss
+
+_c1_k4_models: &c1_k4_models
+  spec4_v1_prior_calib_rank:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_prior
+    loss: *calib_rank_loss
+  spec4_v2_prior_prec_rank:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_v2_prior
+    loss: *prec_rank_loss
+  spec4_v2_prior_calib_rank:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_v2_prior
+    loss: *calib_rank_loss
+
+# C1 (5 modules, 4 mid-graph breaks, min lead time >= +4 layers, K=4 speculative verification):
+#   P0:    prev L39 HC4 + emb -> L0..L6 (7 layers, 0 mid-graph breaks)
+#   C1_P1: L3  full_attn      -> L7..L14 (8 layers, +4..+11)
+#   C1_P2: L11 full_attn      -> L15..L22 (8 layers, +4..+11)
+#   C1_P3: L19 full_attn      -> L23..L30 (8 layers, +4..+11)
+#   C1_P4: L27 full_attn      -> L31..L39 (9 layers, +4..+12)
+predictions:
+  P0:
+    prediction: {target_start: 0, num_target_layers: 7, hidden_layer: 39, previous_token: true, token_embedding: true, weighted_router_features: true}
+    training: *spec_k4_training
+    models: *p0_k4_models
+  C1_P1:
+    prediction: {target_start: 7, num_target_layers: 8, hidden_layer: 3, curr_router_layers: [0, 1, 2, 3], weighted_router_features: true}
+    training: *spec_k4_training
+    models: *c1_k4_models
+  C1_P2:
+    prediction: {target_start: 15, num_target_layers: 8, hidden_layer: 11, curr_router_layers: [4, 5, 6, 7, 8, 9, 10, 11], weighted_router_features: true}
+    training: *spec_k4_training
+    models: *c1_k4_models
+  C1_P3:
+    prediction: {target_start: 23, num_target_layers: 8, hidden_layer: 19, curr_router_layers: [12, 13, 14, 15, 16, 17, 18, 19], weighted_router_features: true}
+    training: *spec_k4_training
+    models: *c1_k4_models
+  C1_P4:
+    prediction: {target_start: 31, num_target_layers: 9, hidden_layer: 27, curr_router_layers: [20, 21, 22, 23, 24, 25, 26, 27], weighted_router_features: true}
+    training: *spec_k4_training
+    models: *c1_k4_models
