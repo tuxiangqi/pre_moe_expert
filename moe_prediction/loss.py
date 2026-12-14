@@ -194,6 +194,53 @@ def top_cosine(logits, teacher, top_m=16, center=True):
     return 1.0 - F.cosine_similarity(z_s, z_t, dim=-1, eps=1e-6)
 
 
+def burst_focal_bce(logits, labels, mask=None, burst_pos_weight=3.0, burst_fp_weight=5.0,
+                    fp_weight=3.0, gamma_fp=2.0, positive_weight=1.0, negative_weight=1.0):
+    """Sequence-local dynamic novelty/burst-weighted focal BCE (no static global frequencies).
+
+    Within each batch sequence/window, experts not yet seen in earlier positions of the same
+    sequence/window are treated as local burst/novel experts and given higher positive and
+    false-positive weights so the predictor focuses on context-driven cold experts.
+    """
+    probs = torch.sigmoid(logits.detach())
+    active_labels = labels
+    if mask is not None and mask.ndim == 2:
+        active_labels = labels * mask.unsqueeze(-1).unsqueeze(-1).to(labels.dtype)
+    # Causal sequence-local history along dim=1 (within sequence or K-token window)
+    seen_before = (active_labels.cumsum(dim=1) - active_labels) > 0
+    is_burst = ~seen_before
+
+    pos_w = torch.where(is_burst, float(positive_weight) * float(burst_pos_weight), float(positive_weight))
+    fp_base = torch.where(is_burst, float(burst_fp_weight), float(fp_weight))
+    neg_w = float(negative_weight) * (1.0 + fp_base * (probs ** float(gamma_fp)))
+
+    pos_loss = -pos_w * labels * F.logsigmoid(logits)
+    neg_loss = -neg_w * (1.0 - labels) * F.logsigmoid(-logits)
+    return (pos_loss + neg_loss).mean(dim=-1)
+
+
+def window_union_bce(logits, labels, mask=None, fp_weight=4.0, gamma_fp=2.0,
+                     positive_weight=1.0, negative_weight=1.0):
+    """Window-level union precision-focal BCE across the K slots of each verification window."""
+    if logits.ndim != 4:
+        return precision_focal_bce(
+            logits, labels, fp_weight=fp_weight, gamma_fp=gamma_fp,
+            positive_weight=positive_weight, negative_weight=negative_weight,
+        )
+    if mask is not None:
+        m = mask.unsqueeze(-1).unsqueeze(-1)
+        win_logits = logits.masked_fill(~m, -1e4).amax(dim=1)
+        win_labels = (labels * m.to(labels.dtype)).amax(dim=1)
+    else:
+        win_logits = logits.amax(dim=1)
+        win_labels = labels.amax(dim=1)
+    per_win_layer = precision_focal_bce(
+        win_logits, win_labels, fp_weight=fp_weight, gamma_fp=gamma_fp,
+        positive_weight=positive_weight, negative_weight=negative_weight,
+    )  # [W, L]
+    return per_win_layer.unsqueeze(1).expand(-1, logits.size(1), -1)
+
+
 def compute_loss(logits, batch, config):
     logits = logits.float()
     terms = loss_terms(config)
@@ -312,6 +359,28 @@ def compute_loss(logits, batch, config):
                 teacher,
                 top_m=int(options.get('top_m', 16)),
                 center=bool(options.get('center', True)),
+            )
+        elif name == 'burst_focal_bce':
+            value = burst_focal_bce(
+                logits,
+                labels,
+                mask=batch.get('mask'),
+                burst_pos_weight=float(options.get('burst_pos_weight', 3.0)),
+                burst_fp_weight=float(options.get('burst_fp_weight', 5.0)),
+                fp_weight=float(options.get('fp_weight', 3.0)),
+                gamma_fp=float(options.get('gamma_fp', 2.0)),
+                positive_weight=float(options.get('positive_weight', 1.0)),
+                negative_weight=float(options.get('negative_weight', 1.0)),
+            )
+        elif name == 'window_union_bce':
+            value = window_union_bce(
+                logits,
+                labels,
+                mask=batch.get('mask'),
+                fp_weight=float(options.get('fp_weight', 4.0)),
+                gamma_fp=float(options.get('gamma_fp', 2.0)),
+                positive_weight=float(options.get('positive_weight', 1.0)),
+                negative_weight=float(options.get('negative_weight', 1.0)),
             )
         else:
             raise ValueError(f'Unsupported loss term: {name}')

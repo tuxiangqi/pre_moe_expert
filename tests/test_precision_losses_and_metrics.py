@@ -8,12 +8,14 @@ import torch
 
 from moe_prediction.evaluator import evaluate_many
 from moe_prediction.loss import (
+    burst_focal_bce,
     compute_loss,
     precision_focal_bce,
     requires_teacher,
     top_cosine,
     topk_kl,
     weighted_ranking,
+    window_union_bce,
 )
 from moe_prediction.trainer import GracefulStop, _shutdown_loaders
 
@@ -169,6 +171,65 @@ class PrecisionLossAndMetricsTest(unittest.TestCase):
         _shutdown_loaders({'train': loader})
         self.assertTrue(it.closed)
         self.assertIsNone(loader._iterator)
+
+    def test_burst_focal_bce_and_window_union_bce(self):
+        batch = self._dummy_batch(batch_size=2, seq_len=3, num_layers=4, num_experts=32, top_k=8)
+        logits = torch.randn_like(batch['teacher_logits'], requires_grad=True)
+        cfg = {
+            'decode_weight': 8.0,
+            'terms': {
+                'burst_focal_bce': {'weight': 1.0, 'burst_pos_weight': 3.0, 'burst_fp_weight': 5.0},
+                'window_union_bce': {'weight': 0.5, 'fp_weight': 4.0},
+                'weighted_ranking': {'weight': 0.25, 'negatives': 16, 'margin': 0.5},
+            },
+        }
+        loss = compute_loss(logits, batch, cfg)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+
+    def test_evaluator_cold_union_metrics(self):
+        batch = self._dummy_batch(batch_size=2, seq_len=6, num_layers=2, num_experts=32, top_k=4)
+
+        class DummySpecFeatures:
+            class _Cfg:
+                max_draft_len = 3
+            spec_verify = _Cfg()
+
+            def __call__(self, raw, eval_draft_len=3):
+                # Reshape [B=2, S=6, ...] -> [W=4, K=3, ...]
+                b, s, l, k = raw['target_ids'].shape
+                w = b * (s // 3)
+                mask = torch.ones((w, 3), dtype=torch.bool)
+                if eval_draft_len < 3:
+                    mask[:, eval_draft_len:] = False
+                return {
+                    'target_ids': raw['target_ids'].reshape(w, 3, l, k),
+                    'target_weights': raw['target_weights'].reshape(w, 3, l, k),
+                    'teacher_logits': raw['teacher_logits'].reshape(w, 3, l, -1),
+                    'mask': mask,
+                    'phase': torch.ones((w, 3), dtype=torch.long),
+                }
+
+        class PerfectModel(torch.nn.Module):
+            def forward(self, b):
+                out = torch.full_like(b['teacher_logits'], -6.0)
+                out.scatter_(-1, b['target_ids'], 4.0)
+                return out
+
+        res = evaluate_many(
+            {'perfect': (PerfectModel(), {'terms': {'bce': {'weight': 1.0}}})},
+            [batch],
+            torch.device('cpu'),
+            amp=False,
+            features=DummySpecFeatures(),
+            eval_ks=(4, 8),
+            eval_thresholds=(0.5, 0.6),
+        )['perfect']['decode']
+        self.assertGreater(res['cold_miss_rate'], 0.0)
+        self.assertAlmostEqual(res['cold_union_recall_at_4'], 1.0, places=5)
+        self.assertAlmostEqual(res['cold_union_precision_at_p60'], 1.0, places=5)
+        self.assertAlmostEqual(res['cold_union_recall_at_p60'], 1.0, places=5)
 
 
 if __name__ == '__main__':
