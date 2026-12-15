@@ -34,6 +34,8 @@ from moe_prediction.models.features import InputFeatures
 from moe_prediction.models.router_history import RouterHistoryPredictor
 from moe_prediction.predictions import resolve_prediction, with_model_metadata
 from moe_prediction.quantization import (
+    FALLBACK_METHODS,
+    PRIMARY_METHOD,
     SUPPORTED_METHODS,
     QuantConfig,
     dequantize_state_dict,
@@ -181,7 +183,10 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--checkpoint', type=Path, help='Path to a single best.pt checkpoint')
     group.add_argument('--run-dir', type=Path, help='Path to a Slurm run directory containing module subdirs (P0..P8)')
-    parser.add_argument('--method', default='q8_0', choices=SUPPORTED_METHODS, help='Quantization format to export')
+    parser.add_argument('--method', default=PRIMARY_METHOD, choices=SUPPORTED_METHODS,
+                        help=f'Quantization format (default primary: {PRIMARY_METHOD}; fallbacks require --enable-fallback)')
+    parser.add_argument('--enable-fallback', action='store_true',
+                        help=f'Allow non-primary fallback formats: {", ".join(FALLBACK_METHODS)}')
     parser.add_argument('--benchmark', nargs='+', choices=SUPPORTED_METHODS,
                         help='Compare multiple quantization methods on real test data and print accuracy deltas')
     parser.add_argument('--block-size', type=int, default=32, help='GGUF block size (default: 32)')
@@ -195,6 +200,12 @@ def main():
     parser.add_argument('--batch-size', type=int, default=128, help='Eval batch size')
     parser.add_argument('--device', default='auto', help='Device: auto, cpu, or cuda[:idx]')
     args = parser.parse_args()
+
+    if not args.benchmark and args.method != PRIMARY_METHOD and not args.enable_fallback:
+        parser.error(
+            f'Method {args.method!r} is a fallback format (primary is {PRIMARY_METHOD!r}); '
+            'pass --enable-fallback to opt in explicitly.'
+        )
 
     device = torch.device(('cuda' if torch.cuda.is_available() else 'cpu') if args.device == 'auto' else args.device)
 

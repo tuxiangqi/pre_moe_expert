@@ -17,7 +17,9 @@ from pathlib import Path
 
 import torch
 
-SUPPORTED_METHODS = ('fp16', 'q8_0', 'q8_channel', 'q4_0', 'q4_1', 'q4_1_mixed')
+PRIMARY_METHOD = 'q8_0'
+FALLBACK_METHODS = ('fp16', 'q8_channel', 'q4_1_mixed', 'q4_1', 'q4_0')
+SUPPORTED_METHODS = (PRIMARY_METHOD, *FALLBACK_METHODS)
 
 # Layer name substrings kept at higher precision (Q8_0) in mixed-precision mode.
 SENSITIVE_PATTERNS = (
