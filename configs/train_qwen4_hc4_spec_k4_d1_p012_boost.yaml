@@ -1,0 +1,138 @@
+base: training.yaml
+includes:
+  data: data.yaml
+  losses: losses.yaml
+model_path: /cognitive_comp/tuxiangqi/models/Qwen4-35B-A3B
+router_history: true
+
+# Targeted shallow-layer boost (P0, P1, P2) for K=4 D1 (+3..+6):
+#   - P0_boost: adds prev-token L35->L39 trajectory (aux_prev_hidden_layer: 35) + 5 diverse architectures
+#   - P1_boost: adds token_embedding + L2->L3 trajectory (aux_curr_hidden_layers: [2]) + 5 diverse models
+#   - P2_boost: adds token_embedding + L3->L7 trajectory (aux_curr_hidden_layers: [3]) + full L0..L7 router history
+spec_verify:
+  enabled: true
+  max_draft_len: 4
+  length_probs: [0.25, 0.25, 0.25, 0.25]
+  token_mask_id: 248063
+  hidden_mask_seed: 20261211
+  router_mask_value: -1.0
+
+data:
+  root: /cognitive_comp/tuxiangqi/datas/moe_qwen4_500x5_hc4_phaseA
+  sequence_length: 60
+  num_workers: 6
+  prefetch_factor: 4
+
+_boost_training: &boost_training
+  batch_size: 256
+  shuffle_block_size: 4096
+  learning_rate: 0.00035
+  weight_decay: 0.01
+  epochs: 35
+  optimizer: adamw
+  scheduler: cosine_steps
+  bf16: true
+  multi_stream: true
+  compile: true
+  save_best_dtype: bfloat16
+  gradient_clip: 1.0
+  log_interval_seconds: 60
+  checkpoint_interval_seconds: 300
+  eval_ks: [4, 8, 10, 12, 16]
+  eval_thresholds: [0.3, 0.4, 0.5, 0.6, 0.7]
+  selection_metric: union_recall_at_8
+  early_stopping:
+    enabled: true
+    patience: 6
+    min_delta: 0.0001
+  min_lr: 2.0e-05
+  decay_steps: 225000
+
+_burst_union_loss: &burst_union_loss
+  decode_weight: 8.0
+  terms:
+    burst_focal_bce:
+      weight: 1.0
+      burst_pos_weight: 3.0
+      burst_fp_weight: 5.0
+      fp_weight: 3.0
+      gamma_fp: 2.0
+    window_union_bce:
+      weight: 0.5
+      fp_weight: 4.0
+      gamma_fp: 2.0
+    weighted_ranking:
+      weight: 0.25
+      negatives: 16
+      margin: 0.5
+      intra_pos_weight: 0.5
+      intra_margin: 0.15
+
+_burst_strong_loss: &burst_strong_loss
+  decode_weight: 8.0
+  terms:
+    burst_focal_bce:
+      weight: 1.0
+      burst_pos_weight: 4.0
+      burst_fp_weight: 6.0
+      fp_weight: 3.5
+      gamma_fp: 2.0
+    window_union_bce:
+      weight: 0.7
+      fp_weight: 5.0
+      gamma_fp: 2.0
+    weighted_ranking:
+      weight: 0.2
+      negatives: 16
+      margin: 0.5
+      intra_pos_weight: 0.5
+      intra_margin: 0.15
+
+# 5 diverse architectures per GPU sharing ONE DataLoader (multi_stream + compile)
+_p0_boost_models: &p0_boost_models
+  p0_v2_w352_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w352_v2
+    loss: *burst_strong_loss
+  p0_v2_w352_burst_union:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w352_v2
+    loss: *burst_union_loss
+  p0_w256_prior_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w256_prior
+    loss: *burst_strong_loss
+  p0_staged_attn_burst_strong:
+    path: moe_prediction.models.p_gru:hc4_staged_gru_attn_w288_prior
+    loss: *burst_strong_loss
+  p0_w336_noprior_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_chain_w336
+    loss: *burst_strong_loss
+
+_p12_boost_models: &p12_boost_models
+  v1_burst_union:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_prior
+    loss: *burst_union_loss
+  v1_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_prior
+    loss: *burst_strong_loss
+  v2_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_chain_w280_v2_prior
+    loss: *burst_strong_loss
+  deep_burst_union:
+    path: moe_prediction.models.chained_gru:hc4_chain_w256_prior_deep
+    loss: *burst_union_loss
+  deep_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_chain_w256_prior_deep
+    loss: *burst_strong_loss
+
+predictions:
+  P0_boost:
+    prediction: {target_start: 0, num_target_layers: 6, hidden_layer: 39, previous_token: true, token_embedding: true, weighted_router_features: true}
+    training: *boost_training
+    models: *p0_boost_models
+  P1_boost:
+    prediction: {target_start: 6, num_target_layers: 4, hidden_layer: 3, aux_curr_hidden_layers: [2], token_embedding: true, curr_router_layers: [0, 1, 2, 3], weighted_router_features: true}
+    training: *boost_training
+    models: *p12_boost_models
+  P2_boost:
+    prediction: {target_start: 10, num_target_layers: 4, hidden_layer: 7, aux_curr_hidden_layers: [3], token_embedding: true, curr_router_layers: [0, 1, 2, 3, 4, 5, 6, 7], weighted_router_features: true}
+    training: *boost_training
+    models: *p12_boost_models
