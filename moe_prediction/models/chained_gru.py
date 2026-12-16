@@ -423,3 +423,54 @@ hc4_p0_chain_w352_v2 = partial(
     compact_stream_proj_dim=112,
     stream_interaction=True,
 )
+
+# High-capacity 5-module long-window variants (~12M-18M trainable params, ~12-18MB in Q8_0).
+hc4_chain_w448_prior_xl = partial(
+    build_chained_gru,
+    width=448,
+    backbone_blocks=2,
+    gru_layers=2,
+    attn_heads=8,
+    use_router_prior=True,
+    delta_rank=128,
+    prior_init_scale=2.5,
+    compact_stream_proj_dim=192,
+    dynamic_stream_gate=True,
+    stream_interaction=True,
+)
+hc4_chain_w512_prior_xxl = partial(
+    build_chained_gru,
+    width=512,
+    backbone_blocks=3,
+    gru_layers=2,
+    attn_heads=8,
+    use_router_prior=True,
+    delta_rank=160,
+    prior_init_scale=2.5,
+    compact_stream_proj_dim=256,
+    dynamic_stream_gate=True,
+    stream_interaction=True,
+)
+hc4_p0_chain_w512_v2_xl = partial(
+    build_chained_gru,
+    width=512,
+    backbone_blocks=3,
+    gru_layers=2,
+    attn_heads=8,
+    use_router_prior=False,
+    compact_stream_proj_dim=192,
+    stream_interaction=True,
+)
+hc4_p0_chain_w448_prior_xl = partial(
+    build_chained_gru,
+    width=448,
+    backbone_blocks=2,
+    gru_layers=2,
+    attn_heads=8,
+    use_router_prior=True,
+    delta_rank=128,
+    prior_init_scale=1.2,
+    compact_stream_proj_dim=192,
+    dynamic_stream_gate=False,
+    stream_interaction=True,
+)

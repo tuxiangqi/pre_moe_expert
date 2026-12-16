@@ -1,0 +1,147 @@
+base: training.yaml
+includes:
+  data: data.yaml
+  losses: losses.yaml
+model_path: /cognitive_comp/tuxiangqi/models/Qwen4-35B-A3B
+router_history: true
+
+# High-capacity 5-module K=4 (3 draft + 1 orig token) speculative verification config.
+# Strictly 5 modules (only 4 mid-graph breaks!), min lead time +3 layers, XL/XXL capacity (~12M-18M),
+# full trajectory + token_embedding + 8-layer router history + cold-burst & window-union losses.
+spec_verify:
+  enabled: true
+  max_draft_len: 4
+  length_probs: [0.25, 0.25, 0.25, 0.25]
+  token_mask_id: 248063
+  hidden_mask_seed: 20261211
+  router_mask_value: -1.0
+
+data:
+  root: /cognitive_comp/tuxiangqi/datas/moe_qwen4_500x5_hc4_phaseA
+  sequence_length: 60
+  num_workers: 6
+  prefetch_factor: 4
+
+_xl_k4_training: &xl_k4_training
+  batch_size: 256
+  shuffle_block_size: 4096
+  learning_rate: 0.0003
+  weight_decay: 0.01
+  epochs: 35
+  optimizer: adamw
+  scheduler: cosine_steps
+  bf16: true
+  multi_stream: true
+  compile: true
+  save_best_dtype: bfloat16
+  gradient_clip: 1.0
+  log_interval_seconds: 60
+  checkpoint_interval_seconds: 300
+  eval_ks: [4, 8, 10, 12, 16]
+  eval_thresholds: [0.3, 0.4, 0.5, 0.6, 0.7]
+  selection_metric: union_recall_at_8
+  early_stopping:
+    enabled: true
+    patience: 6
+    min_delta: 0.0001
+  min_lr: 1.5e-05
+  decay_steps: 225000
+
+_burst_union_loss: &burst_union_loss
+  decode_weight: 8.0
+  terms:
+    burst_focal_bce:
+      weight: 1.0
+      burst_pos_weight: 3.0
+      burst_fp_weight: 5.0
+      fp_weight: 3.0
+      gamma_fp: 2.0
+    window_union_bce:
+      weight: 0.5
+      fp_weight: 4.0
+      gamma_fp: 2.0
+    weighted_ranking:
+      weight: 0.25
+      negatives: 16
+      margin: 0.5
+      intra_pos_weight: 0.5
+      intra_margin: 0.15
+
+_burst_strong_loss: &burst_strong_loss
+  decode_weight: 8.0
+  terms:
+    burst_focal_bce:
+      weight: 1.0
+      burst_pos_weight: 4.0
+      burst_fp_weight: 6.0
+      fp_weight: 3.5
+      gamma_fp: 2.0
+    window_union_bce:
+      weight: 0.7
+      fp_weight: 5.0
+      gamma_fp: 2.0
+    weighted_ranking:
+      weight: 0.2
+      negatives: 16
+      margin: 0.5
+      intra_pos_weight: 0.5
+      intra_margin: 0.15
+
+_m0_xl_models: &m0_xl_models
+  m0_w512_v2_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w512_v2_xl
+    loss: *burst_strong_loss
+  m0_w512_v2_burst_union:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w512_v2_xl
+    loss: *burst_union_loss
+  m0_w448_prior_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_p0_chain_w448_prior_xl
+    loss: *burst_strong_loss
+
+_m_xl_models: &m_xl_models
+  xl_w448_burst_union:
+    path: moe_prediction.models.chained_gru:hc4_chain_w448_prior_xl
+    loss: *burst_union_loss
+  xxl_w512_burst_union:
+    path: moe_prediction.models.chained_gru:hc4_chain_w512_prior_xxl
+    loss: *burst_union_loss
+  xxl_w512_burst_strong:
+    path: moe_prediction.models.chained_gru:hc4_chain_w512_prior_xxl
+    loss: *burst_strong_loss
+
+# Two complete 5-module (4 mid-graph breaks) K=4 architectures trained side-by-side on 8 GPUs (hgx029):
+#   Plan A (Balanced +3..+10):    M0(L0..5) + M1(L6..13) + M2(L14..21) + M3(L22..29) + M4(L30..39)
+#   Plan B (Non-Uniform shallow): M0(L0..5) + E1_M1(L6..10) + E1_M2(L11..18) + E1_M3(L19..29) + M4(L30..39)
+predictions:
+  M0:
+    prediction: {target_start: 0, num_target_layers: 6, hidden_layer: 39, previous_token: true, token_embedding: true, weighted_router_features: true}
+    training: *xl_k4_training
+    models: *m0_xl_models
+  M1:
+    prediction: {target_start: 6, num_target_layers: 8, hidden_layer: 3, aux_curr_hidden_layers: [2], token_embedding: true, curr_router_layers: [0, 1, 2, 3], weighted_router_features: true}
+    training: *xl_k4_training
+    models: *m_xl_models
+  M2:
+    prediction: {target_start: 14, num_target_layers: 8, hidden_layer: 11, aux_curr_hidden_layers: [7], token_embedding: true, curr_router_layers: [4, 5, 6, 7, 8, 9, 10, 11], weighted_router_features: true}
+    training: *xl_k4_training
+    models: *m_xl_models
+  M3:
+    prediction: {target_start: 22, num_target_layers: 8, hidden_layer: 19, aux_curr_hidden_layers: [15], token_embedding: true, curr_router_layers: [12, 13, 14, 15, 16, 17, 18, 19], weighted_router_features: true}
+    training: *xl_k4_training
+    models: *m_xl_models
+  M4:
+    prediction: {target_start: 30, num_target_layers: 10, hidden_layer: 27, aux_curr_hidden_layers: [23], token_embedding: true, curr_router_layers: [20, 21, 22, 23, 24, 25, 26, 27], weighted_router_features: true}
+    training: *xl_k4_training
+    models: *m_xl_models
+  E1_M1:
+    prediction: {target_start: 6, num_target_layers: 5, hidden_layer: 3, aux_curr_hidden_layers: [2], token_embedding: true, curr_router_layers: [0, 1, 2, 3], weighted_router_features: true}
+    training: *xl_k4_training
+    models: *m_xl_models
+  E1_M2:
+    prediction: {target_start: 11, num_target_layers: 8, hidden_layer: 7, aux_curr_hidden_layers: [3], token_embedding: true, curr_router_layers: [0, 1, 2, 3, 4, 5, 6, 7], weighted_router_features: true}
+    training: *xl_k4_training
+    models: *m_xl_models
+  E1_M3:
+    prediction: {target_start: 19, num_target_layers: 11, hidden_layer: 15, aux_curr_hidden_layers: [11], token_embedding: true, curr_router_layers: [8, 9, 10, 11, 12, 13, 14, 15], weighted_router_features: true}
+    training: *xl_k4_training
+    models: *m_xl_models
