@@ -6,6 +6,7 @@ Supports all 8 modules of our dual 5-module layout (Plan A: M0..M4, Plan B: M0+E
 Each module is ~2.5M-3.5M params (~3 MB in Q8_0; ~15 MB total for 5 modules).
 """
 import argparse
+import concurrent.futures
 import json
 import random
 import time
@@ -104,6 +105,24 @@ def load_prefill_slice(req_dir: Path, hidden_layers: list[int], curr_router_laye
         tok_mm = np.load(req_dir / "token_ids.npy", mmap_mode="r")
         rec["token_ids"] = torch.from_numpy(np.array(tok_mm[start:stop], dtype=np.int32))
     return rec
+
+
+def preload_shard(paths, shard_idx: int, shard_size: int, hidden_layers, curr_router_layers,
+                  target_start, num_target_layers, max_tokens_per_req, include_tokens):
+    """Load a deterministic non-overlapping shard of requests (wrapping cleanly over full split)."""
+    n = len(paths)
+    if shard_size >= n:
+        chosen = list(paths)
+    else:
+        start = (shard_idx * shard_size) % n
+        chosen = [paths[(start + i) % n] for i in range(shard_size)]
+    recs = []
+    for p in chosen:
+        r = load_prefill_slice(p, hidden_layers, curr_router_layers, target_start,
+                               num_target_layers, max_tokens_per_req, include_tokens)
+        if r is not None:
+            recs.append(r)
+    return recs
 
 
 def preload_split(paths, max_reqs, hidden_layers, curr_router_layers, target_start,
@@ -291,6 +310,8 @@ def main():
     ap.add_argument("--steps", type=int, default=20000)
     ap.add_argument("--eval-every", type=int, default=2500)
     ap.add_argument("--max-train-reqs", type=int, default=240)
+    ap.add_argument("--rotate-every", type=int, default=0,
+                    help="If >0, asynchronously rotate to a fresh shard of max-train-reqs every N steps to cover 100%% of train split.")
     ap.add_argument("--max-eval-reqs", type=int, default=50)
     ap.add_argument("--max-tokens-per-req", type=int, default=2048)
     ap.add_argument("--width", type=int, default=256)
@@ -315,10 +336,19 @@ def main():
     print(f"[{args.module}] Preloading prefill slices from {args.data_root}...", flush=True)
     t0 = time.perf_counter()
     splits = make_splits(args.data_root, seed=42)
-    train_recs = preload_split(
-        splits["train"], args.max_train_reqs, hidden_layers, curr_router_layers,
-        target_start, num_target_layers, args.max_tokens_per_req, is_m0
-    )
+    train_paths = list(splits["train"])
+    random.Random(42).shuffle(train_paths)  # mix all 5 length buckets evenly across shards
+    shard_idx = 0
+    if args.rotate_every > 0:
+        train_recs = preload_shard(
+            train_paths, shard_idx, args.max_train_reqs, hidden_layers, curr_router_layers,
+            target_start, num_target_layers, args.max_tokens_per_req, is_m0
+        )
+    else:
+        train_recs = preload_split(
+            train_paths, args.max_train_reqs, hidden_layers, curr_router_layers,
+            target_start, num_target_layers, args.max_tokens_per_req, is_m0
+        )
     val_recs = preload_split(
         splits["val"], args.max_eval_reqs, hidden_layers, curr_router_layers,
         target_start, num_target_layers, args.max_tokens_per_req, is_m0
@@ -327,18 +357,22 @@ def main():
         splits["test"], args.max_eval_reqs, hidden_layers, curr_router_layers,
         target_start, num_target_layers, args.max_tokens_per_req, is_m0
     )
-    print(f"[{args.module}] Loaded train={len(train_recs)} ({sum(r['n'] for r in train_recs):,} toks), "
+    print(f"[{args.module}] Loaded shard0 train={len(train_recs)}/{len(train_paths)} ({sum(r['n'] for r in train_recs):,} toks), "
           f"val={len(val_recs)}, test={len(test_recs)} in {time.perf_counter()-t0:.1f}s", flush=True)
 
     hidden_dim = train_recs[0]["hidden"][hidden_layers[0]].shape[-1]
+    d_main = int(args.width * 0.75)
+    d_aux = int(args.width * 0.375)
+    router_dim = args.width
     if is_m0:
         emb = load_embedding(args.model_path, expected_dim=2048)
         model = PrefillSetUnionM0Predictor(
-            hidden_dim, emb, num_target_layers=num_target_layers, width=args.width
+            hidden_dim, emb, num_target_layers=num_target_layers, width=args.width, d_tok=d_main
         )
     else:
         model = PrefillSetUnionPredictor(
-            hidden_dim, hidden_dim, len(curr_router_layers), num_target_layers, width=args.width
+            hidden_dim, hidden_dim, len(curr_router_layers), num_target_layers,
+            width=args.width, d_main=d_main, d_aux=d_aux, router_dim=router_dim
         )
     model = model.to(device)
 
@@ -355,6 +389,9 @@ def main():
         "curr_router_layers": curr_router_layers,
         "hidden_dim": hidden_dim,
         "width": args.width,
+        "d_main": d_main,
+        "d_aux": d_aux,
+        "router_dim": router_dim,
         "trainable_params": trainable_params,
         "est_q8_mb": est_q8_mb,
     }
@@ -367,6 +404,17 @@ def main():
     u_weights = [0.12, 0.13, 0.25, 0.20, 0.30]
     rng = random.Random(42)
 
+    # Background async shard preloader for zero-stall full-dataset rotation
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1) if args.rotate_every > 0 else None
+    next_shard_fut = None
+    if executor is not None:
+        shard_idx += 1
+        next_shard_fut = executor.submit(
+            preload_shard, train_paths, shard_idx, args.max_train_reqs,
+            hidden_layers, curr_router_layers, target_start, num_target_layers,
+            args.max_tokens_per_req, is_m0
+        )
+
     best_score = -1.0
     t_train = time.perf_counter()
     running_loss = 0.0
@@ -376,6 +424,21 @@ def main():
         if stop_file.exists() or parent_stop_file.exists():
             print(f"[{args.module}] STOP sentinel detected at step {step}, exiting gracefully.", flush=True)
             break
+
+        if executor is not None and step > 1 and (step - 1) % args.rotate_every == 0:
+            t_wait = time.perf_counter()
+            new_recs = next_shard_fut.result()
+            if new_recs:
+                train_recs = new_recs
+            print(f"[{args.module}] Swapped to shard {shard_idx} ({len(train_recs)} reqs, "
+                  f"{sum(r['n'] for r in train_recs):,} toks, wait={time.perf_counter()-t_wait:.1f}s)", flush=True)
+            if step + args.rotate_every <= args.steps:
+                shard_idx += 1
+                next_shard_fut = executor.submit(
+                    preload_shard, train_paths, shard_idx, args.max_train_reqs,
+                    hidden_layers, curr_router_layers, target_start, num_target_layers,
+                    args.max_tokens_per_req, is_m0
+                )
 
         model.train()
         u = rng.choices(u_choices, weights=u_weights, k=1)[0]
@@ -421,6 +484,9 @@ def main():
                   f"U=64 p>=0.5 R={s64['R']}% P={s64['P']}% cR={s64['cold_R']}% cP={s64['cold_P']}% | "
                   f"U=256 p>=0.5 R={s256['R']}% P={s256['P']}% cR={s256['cold_R']}% cP={s256['cold_P']}%",
                   flush=True)
+
+    if executor is not None:
+        executor.shutdown(wait=False)
 
     # Load best checkpoint and run final test evaluation
     ckpt = torch.load(out_dir / "best.pt", map_location=device, weights_only=True)
